@@ -21,5 +21,15 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
         public int LaborCount { get; set; }
         public int FinancialClearanceCount { get; set; }
         public int StatusTotalCount => EngineerRequestCount + TransferCount + LaborCount + FinancialClearanceCount;
+
+        // ── Participation summary for the whole (unpaginated) result ──
+        public int AssignedToMeCount { get; set; }
+        public int CreatedByMeCount { get; set; }
+
+        // ── Per-department breakdown ──
+        // One entry per department present in the result. Lets a multi-department user
+        // see and filter every department's work in a single feed instead of switching
+        // their active department.
+        public List<RequestDepartmentSummaryDto> DepartmentSummaries { get; set; } = new();
     }
 }

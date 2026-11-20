@@ -23,5 +23,24 @@ namespace Contracting.Domain.Entities.business
         /// item code, etc.) leave this null.
         /// </summary>
         public int? ReceivedQuantity { get; set; }
+
+        // ── Cost Control / Finance review ────────────────────────────────────────
+        // Same contract as EngineerRequestSpecialFieldItem: the submitted value is never
+        // overwritten and rows are never deleted. For a list group these apply to the row as a
+        // whole — the quantity cell carries ApprovedQuantity, and IsExcluded strikes off the
+        // whole RowIndex.
+
+        /// <summary>Quantity the review approved for this row. Null = not reviewed.</summary>
+        public int? ApprovedQuantity { get; set; }
+
+        /// <summary>The whole row was struck off by a review. Kept, not deleted.</summary>
+        public bool IsExcluded { get; set; }
+
+        /// <summary>Why the row was excluded — required when <see cref="IsExcluded"/> is set.</summary>
+        public string? ExclusionReason { get; set; }
+
+        public Guid? AdjustedById { get; set; }
+        public Engineer? AdjustedBy { get; set; }
+        public DateTimeOffset? AdjustedAt { get; set; }
     }
 }

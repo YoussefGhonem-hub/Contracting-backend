@@ -28,14 +28,17 @@ namespace Contracting.Infrustructure.Features.business
         private readonly INotificationService _notificationService;
         private readonly IStringLocalizer<SharedResources> _localizer;
         private readonly ILogger<TransferRequestService> _logger;
+        private readonly IRequestWorkflowEngine _workflow;
 
         public TransferRequestService(
             ApplicationDbContext db,
             Storage.AWS3.Services.IStorageService storageService,
             INotificationService notificationService,
             IStringLocalizer<SharedResources> localizer,
-            ILogger<TransferRequestService> logger)
+            ILogger<TransferRequestService> logger,
+            IRequestWorkflowEngine workflow)
         {
+            _workflow = workflow;
             _db = db;
             _storageService = storageService;
             _notificationService = notificationService;
@@ -66,7 +69,11 @@ namespace Contracting.Infrustructure.Features.business
                 DestinationWarehouse = dto.DestinationWarehouse,
                 RequestedById = engineer?.Id,
                 Notes = dto.Notes,
-                StatusId = s.New
+                StatusId = s.New,
+                // Transfers had no department of their own; it was always inferred from the
+                // requester. Storing it makes stage routing possible and keeps the inferred value
+                // identical to what the old queries derived.
+                DepartmentId = engineer?.DepartmentId
             };
 
             foreach (var itemDto in dto.Items)
@@ -102,6 +109,21 @@ namespace Contracting.Infrustructure.Features.business
                 ToStatusId = s.New,
                 ActionType = "Submitted"
             });
+
+            // Attach the branch's configured workflow, when there is one. With none configured
+            // nothing changes and the transfer follows the original status ladder.
+            var firstStage = await _workflow.AttachAsync(request, RequestTypeKeys.TransferRequest);
+            if (firstStage is not null)
+            {
+                request.Activities.Add(new TransferRequestActivity
+                {
+                    EngineerId   = engineer?.Id,
+                    FromStatusId = s.New,
+                    ToStatusId   = firstStage.StatusId,
+                    ToStageId    = firstStage.Id,
+                    ActionType   = WorkflowActivityTypes.WorkflowStarted
+                });
+            }
 
             await _db.TransferRequests.AddAsync(request);
             await _db.SaveChangesAsync();
@@ -287,6 +309,11 @@ namespace Contracting.Infrustructure.Features.business
             var fromStatusId = request.StatusId;
             Guid toStatusId;
             var actionLower = dto.ActionType.Trim().ToLower();
+
+            // Transfers running a configured stage workflow go through the engine instead of the
+            // hard-coded ladder below: the stage decides the status and the owning department.
+            if (request.CurrentStageId.HasValue && WorkflowActions.IsWorkflowAction(actionLower))
+                return await TakeWorkflowActionAsync(request, engineer, dto, actionLower);
 
             switch (actionLower)
             {
@@ -535,12 +562,49 @@ namespace Contracting.Infrustructure.Features.business
             return $"TRF-{year}-{(count + 1):D5}";
         }
 
+        /// <summary>
+        /// Approve / return / reject one stage of a configured workflow. The engine owns the rules
+        /// and the authorization; this applies the transition and logs it in this type's own
+        /// activity table.
+        /// </summary>
+        private async Task<ErrorOr<GetTransferRequestDto>> TakeWorkflowActionAsync(
+            TransferRequest request,
+            Domain.Entities.master.Engineer? engineer,
+            TransferRequestActionDto dto,
+            string actionLower)
+        {
+            var prepared = await _workflow.PrepareTransitionAsync(
+                request, actionLower, dto.ToStageId, dto.Comments);
+
+            if (prepared.IsError) return prepared.Errors;
+
+            var transition = prepared.Value;
+            _workflow.Apply(request, transition);
+
+            _db.TransferRequestActivities.Add(new TransferRequestActivity
+            {
+                TransferRequestId = request.Id,
+                EngineerId   = engineer?.Id,
+                FromStatusId = transition.FromStatusId,
+                ToStatusId   = transition.ToStatusId,
+                FromStageId  = transition.FromStageId,
+                ToStageId    = transition.ToStageId,
+                ActionType   = transition.ActivityType,
+                Comments     = transition.Comments
+            });
+
+            await _db.SaveChangesAsync();
+
+            return await GetByIdAsync(request.Id);
+        }
+
         private static GetDropDownStatusDto? MapStatus(Status? s) => s is null ? null : new GetDropDownStatusDto
         {
             Id = s.Id,
             nameEn = s.nameEn,
             nameAr = s.nameAr,
             Code = s.Code,
+            Kind = s.Kind,
             orderNumber = s.orderNumber,
             iconName = s.iconName
         };

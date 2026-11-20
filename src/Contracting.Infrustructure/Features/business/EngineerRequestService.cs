@@ -11,6 +11,7 @@ using Contracting.Shared.BusinessDtos.EngineerRequestNotesDtos;
 using Contracting.Domain.Entities.business.enums;
 using Contracting.Shared.BusinessDtos.EngineerRequestDto;
 using Contracting.Shared.BusinessDtos.PurchaseRequestDto;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Shared.BusinessDtos.UnifiedRequestDto;
 using Contracting.Shared.BusinessDtos.TransferRequestDto;
 using Contracting.Shared.BusinessDtos.LaborAttendanceDto;
@@ -44,21 +45,16 @@ public class EngineerRequestService : IEngineerRequestService
     private readonly IStringLocalizer<SharedResources> _localizer;
     private readonly IStorageService _storageService;
     private readonly ILogger<EngineerRequestService> _logger;
-    private static readonly string[] InProgressKeywords = { "in progress", "progress", "processing", "working" };
-    private static readonly string[] DelayedKeywords = { "delay", "delayed", "late", "overdue" };
-    private static readonly string[] CompletedKeywords = { "completed", "complete", "done", "finished", "finish", "closed" };
-    private static readonly string[] NewPendingKeywords = { "new", "pending", "open", "submitted", "created" };
-    private static readonly string[] RejectedKeywords = { "rejected", "reject", "denied", "deny" };
-    private static readonly string[] PendingInfoKeywords = { "missing information", "missing info", "missing_information" };
-
-    private static bool StatusMatchesKeywords(Contracting.Domain.Entities.master.Status status, string[] keywords)
-        => keywords.Any(k =>
-            (status.Code?.Contains(k, StringComparison.OrdinalIgnoreCase) == true) ||
-            (status.nameEn?.Contains(k, StringComparison.OrdinalIgnoreCase) == true) ||
-            (status.nameAr?.Contains(k, StringComparison.OrdinalIgnoreCase) == true));
+    private readonly IRequestWorkflowEngine _workflow;
+    // What a status *means* comes from Status.Kind via StatusKindResolver, never from its name.
+    // Behaviour used to be decided by substring-matching the name against keyword lists, which
+    // meant an admin-created status called "Review Completed" would fire the goods-receipt flow
+    // and one called "Rejected Items Review" would make the request look final. The resolver
+    // still falls back to those keywords for rows whose Kind has not been set, so existing data
+    // behaves exactly as before.
 
 
-    public EngineerRequestService(ApplicationDbContext db, IMapper mapper, INotificationService notificationService, IStringLocalizer<SharedResources> localizer, IStorageService storageService, ILogger<EngineerRequestService> logger)
+    public EngineerRequestService(ApplicationDbContext db, IMapper mapper, INotificationService notificationService, IStringLocalizer<SharedResources> localizer, IStorageService storageService, ILogger<EngineerRequestService> logger, IRequestWorkflowEngine workflow)
     {
         _db = db;
         _mapper = mapper;
@@ -66,6 +62,7 @@ public class EngineerRequestService : IEngineerRequestService
         _localizer = localizer;
         _storageService = storageService;
         _logger = logger;
+        _workflow = workflow;
     }
 
     // ---------------- CREATE ----------------
@@ -264,7 +261,24 @@ public class EngineerRequestService : IEngineerRequestService
             ActionType = EngineerRequestActionType.Created.ToString()
         };
         await _db.EngineerRequestActivites.AddAsync(createActivity);
-        
+
+        // Attach the branch's configured workflow, if there is one. This sets the request's
+        // first stage and moves it into that stage's department; with no workflow configured
+        // nothing changes and the request behaves exactly as it always has.
+        var firstStage = await _workflow.AttachAsync(request, request.RequestType);
+        if (firstStage is not null)
+        {
+            await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
+            {
+                EngineerRequestId = request.Id,
+                EngineerId        = engineer?.Id,
+                FromStatusId      = createActivity.StatusId,
+                StatusId          = request.StatusId,
+                ToStageId         = firstStage.Id,
+                ActionType        = WorkflowActivityTypes.WorkflowStarted
+            });
+        }
+
         await _db.SaveChangesAsync();
 
         // Reload with navigation properties (including attachments)
@@ -368,20 +382,29 @@ public class EngineerRequestService : IEngineerRequestService
         if (!isSuperAdmin && targetDept.BranchId != requesterBranchId)
             return Error.Validation("Department.WrongBranch", "The selected department does not belong to your branch.");
 
-        // Validate the target engineer belongs to that department (via EngineerDepartments or legacy DepartmentId)
-        var assignedEngineer = await _db.Engineers
-            .AsNoTracking()
-            .FirstOrDefaultAsync(e => e.Id == dto.AssignToEngineerId && !e.IsDeleted);
+        // The assignee is optional. Omitted means "route this to the department": the request
+        // arrives unassigned and the department's Team Leader picks it up or delegates it, exactly
+        // as a request raised to a department has always behaved.
+        var assignToEngineerId = dto.AssignToEngineerId == Guid.Empty ? null : dto.AssignToEngineerId;
+        Engineer? assignedEngineer = null;
 
-        if (assignedEngineer is null)
-            return Error.NotFound("Engineer.NotFound", _localizer[SharedResourcesKeys.NotFound]);
+        if (assignToEngineerId.HasValue)
+        {
+            // Validate the target engineer belongs to that department (via EngineerDepartments or legacy DepartmentId)
+            assignedEngineer = await _db.Engineers
+                .AsNoTracking()
+                .FirstOrDefaultAsync(e => e.Id == assignToEngineerId.Value && !e.IsDeleted);
 
-        var engineerInDept = await _db.EngineerDepartments
-            .AnyAsync(ed => ed.EngineerId == dto.AssignToEngineerId && ed.DepartmentId == dto.DepartmentId)
-            || assignedEngineer.DepartmentId == dto.DepartmentId;
+            if (assignedEngineer is null)
+                return Error.NotFound("Engineer.NotFound", _localizer[SharedResourcesKeys.NotFound]);
 
-        if (!engineerInDept)
-            return Error.Validation("Engineer.NotInDepartment", "The selected engineer does not belong to the chosen department.");
+            var engineerInDept = await _db.EngineerDepartments
+                .AnyAsync(ed => ed.EngineerId == assignToEngineerId.Value && ed.DepartmentId == dto.DepartmentId)
+                || assignedEngineer.DepartmentId == dto.DepartmentId;
+
+            if (!engineerInDept)
+                return Error.Validation("Engineer.NotInDepartment", "The selected engineer does not belong to the chosen department.");
+        }
 
         var firstStatus = await _db.Statuses
             .AsNoTracking()
@@ -391,7 +414,7 @@ public class EngineerRequestService : IEngineerRequestService
         {
             RequestType    = "InternalRequest",
             EngineerId     = engineer.Id,
-            assignToId     = dto.AssignToEngineerId,
+            assignToId     = assignToEngineerId,
             DepartmentId   = dto.DepartmentId,
             PriorityId     = dto.PriorityId == Guid.Empty ? null : dto.PriorityId,
             RequestTitle   = dto.RequestTitle,
@@ -426,30 +449,42 @@ public class EngineerRequestService : IEngineerRequestService
             }).ToList() ?? new List<EngineerRequestAttachment>();
         }
 
-        // Seed activity: Created + immediately Assigned
+        // Seed activity: Created, plus Assigned only when a person was actually named
         request.EngineerRequestActivites.Add(new EngineerRequestActivite
         {
             EngineerId = engineer.Id,
             StatusId   = request.StatusId,
             ActionType = EngineerRequestActionType.Created.ToString()
         });
-        request.EngineerRequestActivites.Add(new EngineerRequestActivite
+        if (assignedEngineer is not null)
         {
-            EngineerId = engineer.Id,
-            StatusId   = request.StatusId,
-            ActionType = EngineerRequestActionType.Assigned.ToString()
-        });
+            request.EngineerRequestActivites.Add(new EngineerRequestActivite
+            {
+                EngineerId = engineer.Id,
+                StatusId   = request.StatusId,
+                ActionType = EngineerRequestActionType.Assigned.ToString()
+            });
+        }
 
         await _db.EngineerRequests.AddAsync(request);
         await _db.SaveChangesAsync();
 
-        // Notify the assigned engineer
-        await _notificationService.SendNotificationToUserAsync(
-            assignedEngineer.ApplicationUserId,
-            _localizer[SharedResourcesKeys.NotificationAssignedTitle],
-            _localizer[SharedResourcesKeys.NotificationAssignedBody],
-            request.Id,
-            request.DepartmentId);
+        if (assignedEngineer is not null)
+        {
+            // Named assignee: tell them directly.
+            await _notificationService.SendNotificationToUserAsync(
+                assignedEngineer.ApplicationUserId,
+                _localizer[SharedResourcesKeys.NotificationAssignedTitle],
+                _localizer[SharedResourcesKeys.NotificationAssignedBody],
+                request.Id,
+                request.DepartmentId);
+        }
+        else
+        {
+            // Routed to the department: the Team Leader decides who takes it. With no team lead,
+            // every member is told, matching how the system already handles a lead-less department.
+            await NotifyDepartmentOfNewRequestAsync(dto.DepartmentId, request.Id);
+        }
 
         // Reload with navigation properties
         var created = await _db.EngineerRequests
@@ -489,10 +524,10 @@ public class EngineerRequestService : IEngineerRequestService
             return Error.NotFound("Request.NotFound", _localizer[SharedResourcesKeys.RequestNotFound]);
 
         // Rejected requests are final — cannot be edited
-        if (request.Status != null && StatusMatchesKeywords(request.Status, RejectedKeywords))
+        if (request.Status.Is(StatusKinds.Rejected))
             return Error.Forbidden("Request.Rejected", _localizer[SharedResourcesKeys.RequestRejectedCannotEdit]);
 
-        bool isPendingInfo = request.Status != null && StatusMatchesKeywords(request.Status, PendingInfoKeywords);
+        bool isPendingInfo = request.Status.Is(StatusKinds.PendingInfo);
 
         // Allow update only when: status is Missing Information, OR request not yet assigned
         if (!isPendingInfo && request.assignToId != null && request.assignToId != Guid.Empty)
@@ -707,15 +742,19 @@ public class EngineerRequestService : IEngineerRequestService
 
         await _db.SaveChangesAsync();
 
-        // If request was in Missing Information, auto-reset status back to New
-        if (isPendingInfo)
+        // If request was in Missing Information, auto-reset status back to New.
+        //
+        // Skipped for workflow-driven requests: "back to New" is meaningless there — the request
+        // belongs to a stage, and the way back is the workflow's own return action, which puts it
+        // at a real earlier stage with that stage's status.
+        if (isPendingInfo && !request.CurrentStageId.HasValue)
         {
             var allStatuses = await _db.Statuses
                 .AsNoTracking()
                 .OrderBy(s => s.orderNumber)
                 .ToListAsync();
 
-            var targetStatus = allStatuses.FirstOrDefault(s => StatusMatchesKeywords(s, NewPendingKeywords))
+            var targetStatus = allStatuses.FirstOrDefault(s => s.Is(StatusKinds.New))
                             ?? allStatuses.OrderBy(s => s.orderNumber).FirstOrDefault();
 
             if (targetStatus != null && targetStatus.Id != request.StatusId)
@@ -785,6 +824,46 @@ public class EngineerRequestService : IEngineerRequestService
     // rule to a request query. Admins and department team leads see everything in their scope;
     // other engineers only see unassigned requests in team-lead-less departments, plus anything
     // already assigned to or created by them. Mirrors GetEngineerRequestsWithOriginalLogicAsync.
+    /// <summary>
+    /// Every engineer who belongs to one of <paramref name="teamLeadDeptIds"/> — i.e. the team a
+    /// Team Leader is responsible for.
+    ///
+    /// This exists because a request's <c>DepartmentId</c> is the department it was raised **to**,
+    /// not the one it came **from**. For most team leads the two coincide, so their department's
+    /// work lands in their queue naturally. For a Site team lead it never does: their site
+    /// engineers raise requests to Procurement, Finance and so on, so without this the lead could
+    /// not see any of their own team's work. Matching on the raiser closes that gap.
+    /// </summary>
+    private async Task<List<Guid>> GetTeamMemberEngineerIdsAsync(
+        List<Guid> teamLeadDeptIds,
+        Guid selfEngineerId,
+        CancellationToken cancellationToken)
+    {
+        if (teamLeadDeptIds.Count == 0) return new List<Guid>();
+
+        var viaJoinTable = await _db.EngineerDepartments
+            .AsNoTracking()
+            .Where(ed => teamLeadDeptIds.Contains(ed.DepartmentId))
+            .Select(ed => ed.EngineerId)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        // Engineers that predate EngineerDepartments carry a single department column instead.
+        var viaLegacy = await _db.Engineers
+            .AsNoTracking()
+            .Where(e => e.DepartmentId.HasValue
+                     && teamLeadDeptIds.Contains(e.DepartmentId.Value)
+                     && !e.IsDeleted)
+            .Select(e => e.Id)
+            .ToListAsync(cancellationToken);
+
+        return viaJoinTable
+            .Union(viaLegacy)
+            .Where(id => id != selfEngineerId)   // the lead's own requests are already covered
+            .Distinct()
+            .ToList();
+    }
+
     private async Task<IQueryable<EngineerRequest>> ApplyEngineerRequestVisibilityAsync(
         IQueryable<EngineerRequest> query,
         CancellationToken cancellationToken)
@@ -820,10 +899,15 @@ public class EngineerRequestService : IEngineerRequestService
 
         if (teamLeadDeptIds.Any())
         {
+            // Plus anything raised by their own team, wherever it was raised to — see
+            // GetTeamMemberEngineerIdsAsync for why that is not already covered.
+            var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
+
             return query.Where(r =>
                 (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
                 || r.assignToId == engineer.Id
-                || r.EngineerId == engineer.Id);
+                || r.EngineerId == engineer.Id
+                || (r.EngineerId.HasValue && teamMemberIds.Contains(r.EngineerId.Value)));
         }
 
         var allEngineerDeptIds = await _db.EngineerDepartments
@@ -1304,9 +1388,25 @@ public class EngineerRequestService : IEngineerRequestService
             return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.RequestNotFound]);
 
         // Rejected requests are final — no further actions allowed
-        if (request.Status != null && StatusMatchesKeywords(request.Status, RejectedKeywords))
+        if (request.Status.Is(StatusKinds.Rejected))
             return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.RequestRejectedCannotAction]);
-      
+
+        // ── Workflow-driven requests ──────────────────────────────────────────
+        // Once a request is running a configured workflow, the stage decides the status, so the
+        // caller sends approve/return/reject instead of a target statusId. Requests with no
+        // workflow fall through to the original behaviour below, unchanged.
+        if (request.CurrentStageId.HasValue)
+        {
+            if (WorkflowActions.IsWorkflowAction(actionDto.actionType))
+                return await TakeWorkflowActionAsync(request, currentEngineerId, actionDto);
+
+            // Letting a raw statusId through here would let someone skip stages, which is exactly
+            // what "requests must pass through the stages sequentially" forbids.
+            if (actionDto.statusId.HasValue && actionDto.statusId.Value != request.StatusId)
+                return GenericResponse.FailureResult(
+                    "This request follows a configured workflow. Send actionType 'approve', 'return' or 'reject' instead of a status.");
+        }
+
         // Get department manager
         var departmentId = request.DepartmentId;
         if (!departmentId.HasValue)
@@ -1447,7 +1547,11 @@ public class EngineerRequestService : IEngineerRequestService
 
         // Auto-advance to InProgress when engineer is assigned OR timeline is set,
         // but only if the request is still in New status (don't downgrade from a later state).
-        if (assignmentChanged || timelineSet)
+        //
+        // Skipped for workflow-driven requests: their status is owned by the current stage, so
+        // flipping it here would leave the request showing a status its stage does not map to.
+        // Assigning someone within a stage is fine — it just must not move the status.
+        if ((assignmentChanged || timelineSet) && !request.CurrentStageId.HasValue)
         {
             var s = await StatusResolver.LoadRequestStatusIdsAsync(_db);
             if (request.StatusId == s.New)
@@ -1554,7 +1658,7 @@ public class EngineerRequestService : IEngineerRequestService
         if (actionDto.statusId.HasValue)
         {
             var newStatus = await _db.Statuses.FindAsync(request.StatusId);
-            if (newStatus != null && StatusMatchesKeywords(newStatus, PendingInfoKeywords)
+            if (newStatus.Is(StatusKinds.PendingInfo)
                 && request.EngineerId.HasValue)
             {
                 var creatorAppUserId = request.Engineer?.ApplicationUserId ?? Guid.Empty;
@@ -1570,7 +1674,7 @@ public class EngineerRequestService : IEngineerRequestService
 
             // When office engineer sets status to completed/confirmed → require site engineer receipt confirmation
             // Only applies to departments that have RequiresGoodsReceipt enabled (e.g. Procurement)
-            if (newStatus != null && StatusMatchesKeywords(newStatus, CompletedKeywords)
+            if (newStatus.Is(StatusKinds.Completed)
                 && request.EngineerId.HasValue
                 && request.Department != null && request.Department.RequiresGoodsReceipt)
             {
@@ -1590,6 +1694,497 @@ public class EngineerRequestService : IEngineerRequestService
         }
 
         return GenericResponse.SuccessResult(_localizer[SharedResourcesKeys.ActionTakenSuccess]);
+    }
+
+    // ---------------- WORKFLOW ACTIONS ----------------
+
+    /// <summary>
+    /// Approve / return / reject a stage. The engine owns the rules and the authorization; this
+    /// applies the resulting transition, logs it, and notifies whoever the request now waits on.
+    /// </summary>
+    private async Task<GenericResponse> TakeWorkflowActionAsync(
+        EngineerRequest request,
+        Guid currentEngineerId,
+        TakeActionRequestDto actionDto)
+    {
+        var comments = actionDto.comments
+            ?? actionDto.EngineerRequestNotes?.FirstOrDefault()?.note;
+
+        var prepared = await _workflow.PrepareTransitionAsync(
+            request, actionDto.actionType!, actionDto.toStageId, comments);
+
+        if (prepared.IsError)
+            return GenericResponse.FailureResult(prepared.FirstError.Description);
+
+        var transition = prepared.Value;
+        _workflow.Apply(request, transition);
+
+        await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
+        {
+            EngineerRequestId = request.Id,
+            EngineerId        = currentEngineerId,
+            FromStatusId      = transition.FromStatusId,
+            StatusId          = transition.ToStatusId,
+            FromStageId       = transition.FromStageId,
+            ToStageId         = transition.ToStageId,
+            ActionType        = transition.ActivityType,
+            Comments          = transition.Comments
+        });
+
+        // Completion in a goods-receipt department hands over to the site engineer exactly as the
+        // old "office engineer marks complete" path did.
+        if (transition.TriggersGoodsReceipt && request.EngineerId.HasValue)
+            request.NeedsReceiptConfirmation = true;
+
+        // The request moved department, so whoever it was assigned to in the previous stage is no
+        // longer the right owner. Clearing it puts it in the new department's queue unassigned.
+        if (transition.ToDepartmentId != transition.FromDepartmentId)
+            request.assignToId = null;
+
+        // Any item adjustments made in a review stage are now settled — record who they belong to.
+        await _db.SaveChangesAsync();
+
+        await NotifyWorkflowTransitionAsync(request, transition);
+
+        return GenericResponse.SuccessResult(
+            transition.IsCompletion ? "Request completed."
+            : transition.IsRejection ? "Request rejected."
+            : "Stage approved — the request has moved to the next stage.");
+    }
+
+    /// <summary>
+    /// Tells the people a transition actually affects: the request's creator always, plus the
+    /// department the request has just landed in (so the next stage knows it has work).
+    /// </summary>
+    private async Task NotifyWorkflowTransitionAsync(EngineerRequest request, WorkflowTransition transition)
+    {
+        try
+        {
+            var creatorUserId = request.Engineer?.ApplicationUserId ?? Guid.Empty;
+            if (creatorUserId != Guid.Empty)
+            {
+                var title = transition.IsRejection
+                    ? _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle]
+                    : _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle];
+                await _notificationService.SendNotificationToUserAsync(
+                    creatorUserId, title,
+                    _localizer[SharedResourcesKeys.NotificationRequestUpdatedBody], request.Id);
+            }
+
+            if (transition.IsCompletion || transition.IsRejection) return;
+            if (transition.ToDepartmentId is null || transition.ToDepartmentId == transition.FromDepartmentId) return;
+
+            // Prefer the next department's team lead; with no lead, tell everyone in it.
+            var leadUserIds = await _db.EngineerDepartments
+                .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value
+                          && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
+                .Select(ed => ed.Engineer!.ApplicationUserId)
+                .ToListAsync();
+
+            if (leadUserIds.Count == 0)
+            {
+                leadUserIds = await _db.EngineerDepartments
+                    .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value)
+                    .Select(ed => ed.Engineer!.ApplicationUserId)
+                    .ToListAsync();
+
+                var legacy = await _db.Engineers
+                    .Where(e => e.DepartmentId == transition.ToDepartmentId.Value && !e.IsDeleted)
+                    .Select(e => e.ApplicationUserId)
+                    .ToListAsync();
+
+                leadUserIds = leadUserIds.Union(legacy).ToList();
+            }
+
+            foreach (var userId in leadUserIds.Distinct().Where(id => id != Guid.Empty))
+            {
+                await _notificationService.SendNotificationToUserAsync(
+                    userId,
+                    _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
+                    _localizer[SharedResourcesKeys.NotificationNewRequestBody],
+                    request.Id);
+            }
+        }
+        catch (Exception ex)
+        {
+            // A failed push must never undo an approval that is already committed.
+            _logger.LogError(ex, "Workflow transition notification failed for request {RequestId}", request.Id);
+        }
+    }
+
+    public async Task<ErrorOr<RequestWorkflowStateDto>> GetRequestWorkflowStateAsync(
+        Guid requestId, CancellationToken cancellationToken = default)
+    {
+        var query = _db.EngineerRequests
+            .Include(r => r.EngineerRequestActivites).ThenInclude(a => a.Engineer)
+            .Where(r => r.Id == requestId)
+            .AsSplitQuery();
+
+        var scoped = await ApplyEngineerRequestVisibilityAsync(query, cancellationToken);
+        var request = await scoped.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+
+        if (request is null)
+            return Error.NotFound("Request.NotFound", _localizer[SharedResourcesKeys.RequestNotFound]);
+
+        var history = (request.EngineerRequestActivites ?? new List<EngineerRequestActivite>())
+            .Select(a => new WorkflowStagePass(
+                a.FromStageId,
+                a.ToStageId,
+                a.ActionType,
+                a.EngineerId,
+                a.Engineer == null ? null : $"{a.Engineer.nameEn} / {a.Engineer.nameAr}",
+                a.CreatedDate,
+                a.Comments));
+
+        return await _workflow.GetStateAsync(request, history, cancellationToken);
+    }
+
+    // ---------------- COST CONTROL / FINANCE ITEM REVIEW ----------------
+
+    /// <summary>
+    /// What the review screen needs per line: what was asked for, what this project has already
+    /// received, and the current review state. BOQ figures are null until a BOQ module exists.
+    /// </summary>
+    public async Task<ErrorOr<RequestItemReviewSummaryDto>> GetItemReviewContextAsync(
+        Guid requestId, CancellationToken cancellationToken = default)
+    {
+        var query = _db.EngineerRequests
+            .Include(r => r.SpecialFieldItems).ThenInclude(i => i.ConstructionItem).ThenInclude(c => c!.Units)
+            .Include(r => r.SpecialFieldItems).ThenInclude(i => i.AdjustedBy)
+            .Include(r => r.SpecialFieldListItems).ThenInclude(i => i.DepartmentSpecialField).ThenInclude(d => d!.SpecialField)
+            .Include(r => r.SpecialFieldListItems).ThenInclude(i => i.AdjustedBy)
+            .Where(r => r.Id == requestId)
+            .AsSplitQuery();
+
+        var scoped = await ApplyEngineerRequestVisibilityAsync(query, cancellationToken);
+        var request = await scoped.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+
+        if (request is null)
+            return Error.NotFound("Request.NotFound", _localizer[SharedResourcesKeys.RequestNotFound]);
+
+        var items = new List<RequestItemReviewContextDto>();
+
+        // Picker-based items carry a ConstructionItemId, so "previously purchased" can be summed
+        // per item across the project's earlier requests.
+        var constructionItemIds = (request.SpecialFieldItems ?? new List<EngineerRequestSpecialFieldItem>())
+            .Select(i => i.ConstructionItemId).Distinct().ToList();
+
+        var previouslyPurchased = await GetPreviouslyPurchasedAsync(
+            request.ProjectId, request.Id, constructionItemIds, cancellationToken);
+
+        foreach (var i in request.SpecialFieldItems ?? new List<EngineerRequestSpecialFieldItem>())
+        {
+            items.Add(new RequestItemReviewContextDto
+            {
+                ItemId = i.Id,
+                ItemSource = "SpecialFieldItem",
+                ConstructionItemId = i.ConstructionItemId,
+                ItemCode = i.ConstructionItem?.ItemCode,
+                NameEn = i.ConstructionItem?.nameEn,
+                NameAr = i.ConstructionItem?.nameAr,
+                Unit = i.ConstructionItem?.Units?.FirstOrDefault()?.nameEn,
+                RequestedQuantity = i.Quantity,
+                PreviouslyPurchasedQuantity = previouslyPurchased.TryGetValue(i.ConstructionItemId, out var qty) ? qty : 0,
+                BoqQuantity = null,            // no BOQ module yet — see RequestItemReviewContextDto
+                BoqRemainingQuantity = null,
+                ApprovedQuantity = i.ApprovedQuantity,
+                IsExcluded = i.IsExcluded,
+                ExclusionReason = i.ExclusionReason,
+                AdjustedByName = i.AdjustedBy == null ? null : $"{i.AdjustedBy.nameEn} / {i.AdjustedBy.nameAr}",
+                AdjustedAt = i.AdjustedAt,
+                EffectiveQuantity = i.ApprovedQuantity ?? i.Quantity
+            });
+        }
+
+        // A list-group field stores ONE ROW PER CELL — a 4-column materials list with 2 materials
+        // is 8 rows, grouped by (ListGroupKey, RowIndex). One review line is one material, so the
+        // cells of a row have to be folded together: the quantity cell gives the quantity, the
+        // others give the code, description and unit.
+        var listRows = (request.SpecialFieldListItems ?? new List<EngineerRequestSpecialFieldListItem>())
+            .GroupBy(i => new { Key = i.DepartmentSpecialField?.ListGroupKey ?? string.Empty, i.RowIndex });
+
+        foreach (var row in listRows)
+        {
+            var cells = row.OrderBy(c => c.DepartmentSpecialField?.Order ?? 0).ToList();
+
+            // The quantity cell is the one the review writes against, and the one goods receipt
+            // already tracks ReceivedQuantity on, so it owns the line's identity and state.
+            var quantityCell = PickListCell(cells, ListCellRole.Quantity) ?? cells[0];
+            var requested = int.TryParse(quantityCell.value, out var parsed) ? parsed : 0;
+
+            items.Add(new RequestItemReviewContextDto
+            {
+                ItemId = quantityCell.Id,
+                ItemSource = "SpecialFieldListItem",
+                ListGroupKey = row.Key.Key,
+                RowIndex = row.Key.RowIndex,
+
+                ItemCode = PickListCell(cells, ListCellRole.Code)?.value,
+                NameEn = PickListCell(cells, ListCellRole.Description)?.value,
+                NameAr = PickListCell(cells, ListCellRole.Description)?.value,
+                Unit = PickListCell(cells, ListCellRole.Unit)?.value,
+
+                RequestedQuantity = requested,
+                // No catalogue item to total a purchase history against.
+                PreviouslyPurchasedQuantity = 0,
+                BoqQuantity = null,
+                BoqRemainingQuantity = null,
+
+                ApprovedQuantity = quantityCell.ApprovedQuantity,
+                IsExcluded = quantityCell.IsExcluded,
+                ExclusionReason = quantityCell.ExclusionReason,
+                AdjustedByName = quantityCell.AdjustedBy == null
+                    ? null
+                    : $"{quantityCell.AdjustedBy.nameEn} / {quantityCell.AdjustedBy.nameAr}",
+                AdjustedAt = quantityCell.AdjustedAt,
+                EffectiveQuantity = quantityCell.ApprovedQuantity ?? requested,
+
+                // Every cell verbatim. The role guesses above are a convenience for the standard
+                // code/description/unit/quantity layout; a department can configure any columns it
+                // likes, so this is the only complete answer and the client can render from it.
+                Cells = cells.Select(c => new RequestItemCellDto
+                {
+                    CellId = c.Id,
+                    FieldName = c.DepartmentSpecialField?.SpecialField?.name,
+                    FieldType = c.DepartmentSpecialField?.SpecialField?.fieldType,
+                    Order = c.DepartmentSpecialField?.Order ?? 0,
+                    Value = c.value,
+                    IsQuantity = c.Id == quantityCell.Id
+                }).ToList()
+            });
+        }
+
+        return new RequestItemReviewSummaryDto
+        {
+            ItemCount = items.Count,
+            AdjustedCount = items.Count(x => x.ApprovedQuantity.HasValue),
+            ExcludedCount = items.Count(x => x.IsExcluded),
+            Items = items.OrderBy(x => x.ItemSource).ThenBy(x => x.RowIndex ?? 0).ThenBy(x => x.NameEn).ToList()
+        };
+    }
+
+    private enum ListCellRole { Quantity, Code, Description, Unit }
+
+    /// <summary>
+    /// Picks the cell of a list row that plays a given role, by field type first and then by name.
+    /// Names are matched in English and Arabic because departments configure their own columns.
+    /// Returns null when nothing matches — the caller falls back, and <c>Cells</c> always carries
+    /// the raw truth regardless.
+    /// </summary>
+    private static EngineerRequestSpecialFieldListItem? PickListCell(
+        List<EngineerRequestSpecialFieldListItem> cells, ListCellRole role)
+    {
+        static bool NameHas(EngineerRequestSpecialFieldListItem c, params string[] words)
+        {
+            var name = c.DepartmentSpecialField?.SpecialField?.name;
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            var lower = name.Trim().ToLowerInvariant();
+            return words.Any(w => lower.Contains(w));
+        }
+
+        static bool IsNumberField(EngineerRequestSpecialFieldListItem c)
+            => string.Equals(c.DepartmentSpecialField?.SpecialField?.fieldType, "number",
+                   StringComparison.OrdinalIgnoreCase);
+
+        switch (role)
+        {
+            case ListCellRole.Quantity:
+                // A numeric column is the strongest signal; fall back to the name.
+                return cells.FirstOrDefault(c => IsNumberField(c) && NameHas(c, "qty", "quantity", "كمية"))
+                    ?? cells.FirstOrDefault(IsNumberField)
+                    ?? cells.FirstOrDefault(c => NameHas(c, "qty", "quantity", "كمية"));
+
+            case ListCellRole.Code:
+                return cells.FirstOrDefault(c => NameHas(c, "code", "كود", "رقم الصنف"));
+
+            case ListCellRole.Unit:
+                return cells.FirstOrDefault(c => NameHas(c, "unit", "measure", "uom", "وحدة"));
+
+            case ListCellRole.Description:
+                var described = cells.FirstOrDefault(c =>
+                    NameHas(c, "description", "desc", "item name", "material", "وصف", "بيان", "اسم", "الصنف"));
+                if (described is not null) return described;
+
+                // Nothing named like a description: take the first text cell that is not already
+                // doing another job, so the line at least has something readable on it.
+                var code = PickListCell(cells, ListCellRole.Code);
+                var unit = PickListCell(cells, ListCellRole.Unit);
+                var qty = PickListCell(cells, ListCellRole.Quantity);
+                return cells.FirstOrDefault(c => !IsNumberField(c)
+                                              && c.Id != code?.Id
+                                              && c.Id != unit?.Id
+                                              && c.Id != qty?.Id);
+
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Cost Control cutting quantities down and striking off undocumented lines. The requested
+    /// quantity is never overwritten and no row is deleted, so the site engineer can still see
+    /// what they asked for and what was cut.
+    /// </summary>
+    public async Task<ErrorOr<RequestItemReviewSummaryDto>> ReviewRequestItemsAsync(
+        Guid requestId, ReviewRequestItemsDto dto, CancellationToken cancellationToken = default)
+    {
+        var request = await _db.EngineerRequests
+            .Include(r => r.SpecialFieldItems)
+            // ListGroupKey and the field type are needed to fold a row's cells together and to
+            // find its quantity cell.
+            .Include(r => r.SpecialFieldListItems)
+                .ThenInclude(i => i.DepartmentSpecialField)
+                    .ThenInclude(d => d!.SpecialField)
+            .FirstOrDefaultAsync(r => r.Id == requestId, cancellationToken);
+
+        if (request is null)
+            return Error.NotFound("Request.NotFound", _localizer[SharedResourcesKeys.RequestNotFound]);
+
+        var stage = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
+        if (stage.IsError) return stage.Errors;
+
+        if (dto.Items is null || dto.Items.Count == 0)
+            return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
+
+        var engineerId = await _db.Engineers
+            .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
+            .Select(e => (Guid?)e.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        var now = DateTimeHelper.Now;
+        var unresolved = new List<Guid>();
+        var adjusted = 0;
+
+        foreach (var decision in dto.Items)
+        {
+            if (decision.IsExcluded && string.IsNullOrWhiteSpace(decision.ExclusionReason))
+                return Error.Validation("Review.ReasonRequired",
+                    "A reason is required for every item being excluded.");
+
+            var item = request.SpecialFieldItems?.FirstOrDefault(i => i.Id == decision.ItemId);
+            if (item is not null)
+            {
+                if (decision.ApprovedQuantity.HasValue)
+                {
+                    if (decision.ApprovedQuantity.Value < 0)
+                        return Error.Validation("Review.NegativeQuantity",
+                            "An approved quantity cannot be negative.");
+
+                    // A review exists to cut a request down to what is approved, not to inflate it.
+                    if (decision.ApprovedQuantity.Value > item.Quantity)
+                        return Error.Validation("Review.AboveRequested",
+                            $"Approved quantity ({decision.ApprovedQuantity}) cannot exceed the requested quantity ({item.Quantity}).");
+
+                    item.ApprovedQuantity = decision.ApprovedQuantity.Value;
+                }
+
+                item.IsExcluded = decision.IsExcluded;
+                item.ExclusionReason = decision.IsExcluded ? decision.ExclusionReason : null;
+                item.AdjustedById = engineerId;
+                item.AdjustedAt = now;
+                adjusted++;
+                continue;
+            }
+
+            var listItem = request.SpecialFieldListItems?.FirstOrDefault(i => i.Id == decision.ItemId);
+            if (listItem is not null)
+            {
+                // The client sends the quantity cell's id (that is the ItemId review-context
+                // hands out), but a decision is about the whole material, so it is applied to
+                // every cell of the row. Excluding one cell and not its siblings would leave the
+                // row half struck-off, and reading it back would depend on which cell you looked
+                // at. Tolerant of any cell id, for the same reason.
+                var rowGroupKey = listItem.DepartmentSpecialField?.ListGroupKey;
+                var rowCells = (request.SpecialFieldListItems ?? new List<EngineerRequestSpecialFieldListItem>())
+                    .Where(c => c.RowIndex == listItem.RowIndex
+                             && c.DepartmentSpecialField?.ListGroupKey == rowGroupKey)
+                    .ToList();
+
+                if (rowCells.Count == 0) rowCells.Add(listItem);
+
+                if (decision.ApprovedQuantity.HasValue)
+                {
+                    if (decision.ApprovedQuantity.Value < 0)
+                        return Error.Validation("Review.NegativeQuantity",
+                            "An approved quantity cannot be negative.");
+
+                    // Compare against the quantity actually requested on this row, which lives on
+                    // the numeric cell — not necessarily the cell whose id was sent.
+                    var quantityCell = PickListCell(rowCells, ListCellRole.Quantity) ?? listItem;
+                    var requested = int.TryParse(quantityCell.value, out var parsed) ? parsed : (int?)null;
+                    if (requested.HasValue && decision.ApprovedQuantity.Value > requested.Value)
+                        return Error.Validation("Review.AboveRequested",
+                            $"Approved quantity ({decision.ApprovedQuantity}) cannot exceed the requested quantity ({requested}).");
+
+                    // Only the quantity cell carries a quantity; the text cells stay as typed.
+                    quantityCell.ApprovedQuantity = decision.ApprovedQuantity.Value;
+                }
+
+                foreach (var cell in rowCells)
+                {
+                    cell.IsExcluded = decision.IsExcluded;
+                    cell.ExclusionReason = decision.IsExcluded ? decision.ExclusionReason : null;
+                    cell.AdjustedById = engineerId;
+                    cell.AdjustedAt = now;
+                }
+
+                adjusted++;
+                continue;
+            }
+
+            unresolved.Add(decision.ItemId);
+        }
+
+        if (unresolved.Count > 0)
+            return Error.NotFound("Review.ItemNotFound",
+                $"Item(s) {string.Join(", ", unresolved)} are not on this request.");
+
+        var excludedCount = dto.Items.Count(i => i.IsExcluded);
+        await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
+        {
+            EngineerRequestId = request.Id,
+            EngineerId        = engineerId,
+            FromStatusId      = request.StatusId,
+            StatusId          = request.StatusId,
+            FromStageId       = stage.Value.Id,
+            ToStageId         = stage.Value.Id,
+            ActionType        = WorkflowActivityTypes.ItemsAdjusted,
+            Comments          = string.IsNullOrWhiteSpace(dto.Comments)
+                ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
+                : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+        }, cancellationToken);
+
+        await _db.SaveChangesAsync(cancellationToken);
+
+        return await GetItemReviewContextAsync(requestId, cancellationToken);
+    }
+
+    /// <summary>
+    /// How much of each construction item this project has already received on earlier requests.
+    /// Counts confirmed receipts only, and skips the request being reviewed.
+    /// </summary>
+    private async Task<Dictionary<Guid, int>> GetPreviouslyPurchasedAsync(
+        Guid? projectId,
+        Guid excludeRequestId,
+        List<Guid> constructionItemIds,
+        CancellationToken cancellationToken)
+    {
+        if (projectId is null || constructionItemIds.Count == 0)
+            return new Dictionary<Guid, int>();
+
+        var rows = await _db.EngineerRequestSpecialFieldItems.AsNoTracking()
+            .Where(i => constructionItemIds.Contains(i.ConstructionItemId)
+                     && i.EngineerRequest != null
+                     && i.EngineerRequest.ProjectId == projectId
+                     && i.EngineerRequest.Id != excludeRequestId
+                     && !i.EngineerRequest.IsDeleted
+                     && !i.IsExcluded
+                     && i.ReceivedQuantity != null)
+            .GroupBy(i => i.ConstructionItemId)
+            .Select(g => new { ConstructionItemId = g.Key, Total = g.Sum(i => i.ReceivedQuantity ?? 0) })
+            .ToListAsync(cancellationToken);
+
+        return rows.ToDictionary(r => r.ConstructionItemId, r => r.Total);
     }
 
     // ---------------- REASSIGN REQUEST ----------------
@@ -1679,7 +2274,353 @@ public class EngineerRequestService : IEngineerRequestService
         return GenericResponse.SuccessResult(_localizer[SharedResourcesKeys.ActionTakenSuccess]);
     }
 
+    /// <summary>
+    /// Tells a department it has unassigned work waiting. The Team Leader is the one who decides
+    /// who takes it, so they are notified alone; a department with no lead has nobody to route it,
+    /// so every member is told instead — the same fallback the rest of the system uses.
+    /// </summary>
+    private async Task NotifyDepartmentOfNewRequestAsync(Guid departmentId, Guid requestId)
+    {
+        try
+        {
+            var recipients = await _db.EngineerDepartments
+                .Where(ed => ed.DepartmentId == departmentId
+                          && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
+                .Select(ed => ed.Engineer!.ApplicationUserId)
+                .ToListAsync();
 
+            if (recipients.Count == 0)
+            {
+                recipients = await _db.EngineerDepartments
+                    .Where(ed => ed.DepartmentId == departmentId)
+                    .Select(ed => ed.Engineer!.ApplicationUserId)
+                    .ToListAsync();
+
+                var legacy = await _db.Engineers
+                    .Where(e => e.DepartmentId == departmentId && !e.IsDeleted)
+                    .Select(e => e.ApplicationUserId)
+                    .ToListAsync();
+
+                recipients = recipients.Union(legacy).ToList();
+            }
+
+            foreach (var userId in recipients.Distinct().Where(id => id != Guid.Empty))
+            {
+                await _notificationService.SendNotificationToUserAsync(
+                    userId,
+                    _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
+                    _localizer[SharedResourcesKeys.NotificationNewRequestBody],
+                    requestId,
+                    departmentId);
+            }
+        }
+        catch (Exception ex)
+        {
+            // A failed push must never undo a request that is already saved.
+            _logger.LogError(ex, "Department notification failed for request {RequestId}", requestId);
+        }
+    }
+
+    // ---------------- CURRENT-USER DEPARTMENT CONTEXT ----------------
+    // A user can belong to several departments and — per the "one role everywhere" rule —
+    // holds the same role in each of them. This snapshot is resolved from the database, not
+    // from the departmentId claim on the token, so switching the active department never
+    // changes which requests the user can see: every department they belong to is always in
+    // scope and each row carries the department it came from.
+
+    private sealed class DepartmentInfo
+    {
+        public Guid Id { get; init; }
+        public string? NameEn { get; init; }
+        public string? NameAr { get; init; }
+        public Guid? BranchId { get; init; }
+        public string? BranchNameEn { get; init; }
+        public string? BranchNameAr { get; init; }
+    }
+
+    private sealed class CurrentUserDepartmentContext
+    {
+        public bool IsAdmin { get; init; }
+        public Guid? EngineerId { get; init; }
+        /// <summary>Every department the user belongs to.</summary>
+        public List<Guid> DepartmentIds { get; init; } = new();
+        /// <summary>Departments where the user is the Team Leader.</summary>
+        public List<Guid> TeamLeadDepartmentIds { get; init; } = new();
+        /// <summary>DepartmentId → role name the user holds there.</summary>
+        public Dictionary<Guid, string> RoleByDepartment { get; init; } = new();
+        /// <summary>The single role held across all departments, when one can be determined.</summary>
+        public string? UniformRole { get; init; }
+
+        /// <summary>
+        /// Engineers in the departments this user leads — the team they are responsible for.
+        /// Empty for anyone who leads no department.
+        /// </summary>
+        public List<Guid> TeamMemberIds { get; init; } = new();
+
+        public bool IsTeamLead => TeamLeadDepartmentIds.Count > 0;
+    }
+
+    private async Task<CurrentUserDepartmentContext> GetCurrentUserDepartmentContextAsync(CancellationToken cancellationToken)
+    {
+        var roles = CurrentUser.Roles;
+        var isAdmin = roles.Any(r => r.Equals(RoleNames.SuperAdmin, StringComparison.OrdinalIgnoreCase)
+                                  || r.Equals(RoleNames.Admin, StringComparison.OrdinalIgnoreCase));
+
+        var engineer = Guid.TryParse(CurrentUser.UserId, out var userId)
+            ? await _db.Engineers
+                .AsNoTracking()
+                .Where(e => e.ApplicationUserId == userId && !e.IsDeleted)
+                .Select(e => new { e.Id, e.DepartmentId })
+                .FirstOrDefaultAsync(cancellationToken)
+            : null;
+
+        if (engineer is null)
+            return new CurrentUserDepartmentContext { IsAdmin = isAdmin };
+
+        var links = await _db.EngineerDepartments
+            .AsNoTracking()
+            .Where(ed => ed.EngineerId == engineer.Id)
+            .Select(ed => new { ed.DepartmentId, RoleName = ed.Role != null ? ed.Role.Name : null })
+            .ToListAsync(cancellationToken);
+
+        var roleByDepartment = new Dictionary<Guid, string>();
+        foreach (var link in links.Where(l => !string.IsNullOrEmpty(l.RoleName)))
+            roleByDepartment[link.DepartmentId] = link.RoleName!;
+
+        var departmentIds = links.Select(l => l.DepartmentId).Distinct().ToList();
+
+        // Legacy fallback: engineers predating EngineerDepartments carry a single active
+        // department plus a global identity role.
+        if (engineer.DepartmentId.HasValue && !departmentIds.Contains(engineer.DepartmentId.Value))
+        {
+            departmentIds.Add(engineer.DepartmentId.Value);
+            var legacyRole = roles.FirstOrDefault(RoleNames.IsDepartmentRole);
+            if (legacyRole is not null)
+                roleByDepartment[engineer.DepartmentId.Value] = legacyRole;
+        }
+
+        var teamLeadDepartmentIds = roleByDepartment
+            .Where(kv => kv.Value.Equals(RoleNames.Teamleadengineer, StringComparison.OrdinalIgnoreCase))
+            .Select(kv => kv.Key)
+            .ToList();
+
+        // With the uniform-role rule in place every department maps to the same role, so a
+        // single distinct value is the norm; mixed legacy data simply yields null here.
+        var distinctRoles = roleByDepartment.Values.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var uniformRole = distinctRoles.Count == 1
+            ? distinctRoles[0]
+            : roles.FirstOrDefault(RoleNames.IsDepartmentRole);
+
+        return new CurrentUserDepartmentContext
+        {
+            IsAdmin = isAdmin,
+            EngineerId = engineer.Id,
+            DepartmentIds = departmentIds,
+            TeamLeadDepartmentIds = teamLeadDepartmentIds,
+            RoleByDepartment = roleByDepartment,
+            UniformRole = uniformRole,
+            TeamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDepartmentIds, engineer.Id, cancellationToken)
+        };
+    }
+
+    /// <summary>
+    /// Stamps each row with the department/branch it belongs to and why the caller sees it,
+    /// so a feed that mixes several departments stays readable without a department switch.
+    /// </summary>
+    private async Task EnrichWithUserContextAsync(
+        List<GetUnifiedRequestDto> requests,
+        CurrentUserDepartmentContext context,
+        CancellationToken cancellationToken)
+    {
+        if (requests.Count == 0) return;
+
+        var departmentIds = requests
+            .Where(r => r.DepartmentId.HasValue && r.DepartmentId.Value != Guid.Empty)
+            .Select(r => r.DepartmentId!.Value)
+            .Distinct()
+            .ToList();
+
+        var departments = await LoadDepartmentInfoAsync(departmentIds, cancellationToken);
+
+        foreach (var request in requests)
+        {
+            if (request.DepartmentId.HasValue && departments.TryGetValue(request.DepartmentId.Value, out var info))
+            {
+                request.DepartmentNameEn = info.NameEn;
+                request.DepartmentNameAr = info.NameAr;
+                request.BranchId = info.BranchId;
+                request.BranchNameEn = info.BranchNameEn;
+                request.BranchNameAr = info.BranchNameAr;
+
+                // Several mappers leave the nested Department thin (no branch); fill the gap
+                // so clients can rely on either shape.
+                if (request.Department is not null && request.Department.BranchId is null)
+                {
+                    request.Department.BranchId = info.BranchId;
+                    request.Department.Branch ??= info.BranchId is null
+                        ? null
+                        : new Contracting.Shared.Dtos.MasterDtos.BranchDto.BranchDropDownDto
+                        {
+                            Id = info.BranchId.Value,
+                            nameEn = info.BranchNameEn,
+                            nameAr = info.BranchNameAr
+                        };
+                }
+            }
+
+            request.IsAssignedToMe = context.EngineerId.HasValue
+                && (request.AssignedToId == context.EngineerId
+                    || request.SupervisorId == context.EngineerId);
+            request.IsCreatedByMe = context.EngineerId.HasValue
+                && request.RequestedById == context.EngineerId;
+
+            if (request.DepartmentId.HasValue
+                && context.RoleByDepartment.TryGetValue(request.DepartmentId.Value, out var myRole))
+            {
+                request.IsMyDepartment = true;
+                request.MyRoleInDepartment = myRole;
+            }
+
+            request.IsRaisedByMyTeam = request.RequestedById.HasValue
+                && context.TeamMemberIds.Contains(request.RequestedById.Value);
+            if (request.IsRaisedByMyTeam)
+                request.RaisedByTeamMemberName = request.RequestedBy is null
+                    ? null
+                    : $"{request.RequestedBy.nameEn} / {request.RequestedBy.nameAr}";
+
+            request.VisibilityReason =
+                  request.IsAssignedToMe ? "AssignedToMe"
+                : request.IsCreatedByMe ? "CreatedByMe"
+                : request.DepartmentId.HasValue && context.TeamLeadDepartmentIds.Contains(request.DepartmentId.Value) ? "TeamLeadOfDepartment"
+                // Checked after the lead's own department so a request that is both still reads as
+                // "my department"; this reason is what explains a row sitting in another department.
+                : request.IsRaisedByMyTeam ? "RaisedByMyTeam"
+                : request.IsMyDepartment ? "DepartmentMember"
+                : context.IsAdmin ? "Administrator"
+                : "DepartmentMember";
+        }
+    }
+
+    private async Task<Dictionary<Guid, DepartmentInfo>> LoadDepartmentInfoAsync(
+        List<Guid> departmentIds,
+        CancellationToken cancellationToken)
+    {
+        if (departmentIds.Count == 0) return new Dictionary<Guid, DepartmentInfo>();
+
+        return await _db.Departmentes
+            .AsNoTracking()
+            .Where(d => departmentIds.Contains(d.Id))
+            .Select(d => new DepartmentInfo
+            {
+                Id = d.Id,
+                NameEn = d.nameEn,
+                NameAr = d.nameAr,
+                BranchId = d.BranchId,
+                BranchNameEn = d.Branch != null ? d.Branch.nameEn : null,
+                BranchNameAr = d.Branch != null ? d.Branch.nameAr : null
+            })
+            .ToDictionaryAsync(d => d.Id, cancellationToken);
+    }
+
+    /// <summary>
+    /// Trims an already-visible feed to the caller's own participation. Applied after the
+    /// visibility rules so it can never widen access.
+    /// </summary>
+    private static List<GetUnifiedRequestDto> ApplyParticipationScope(List<GetUnifiedRequestDto> requests, string? scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope) || scope.Equals(RequestParticipationScope.All, StringComparison.OrdinalIgnoreCase))
+            return requests;
+
+        if (scope.Equals(RequestParticipationScope.AssignedToMe, StringComparison.OrdinalIgnoreCase))
+            return requests.Where(r => r.IsAssignedToMe).ToList();
+
+        if (scope.Equals(RequestParticipationScope.CreatedByMe, StringComparison.OrdinalIgnoreCase))
+            return requests.Where(r => r.IsCreatedByMe).ToList();
+
+        if (scope.Equals(RequestParticipationScope.AssignedToOrCreatedByMe, StringComparison.OrdinalIgnoreCase))
+            return requests.Where(r => r.IsAssignedToMe || r.IsCreatedByMe).ToList();
+
+        if (scope.Equals(RequestParticipationScope.MyTeam, StringComparison.OrdinalIgnoreCase))
+            return requests.Where(r => r.IsRaisedByMyTeam).ToList();
+
+        return requests;
+    }
+
+    /// <summary>
+    /// Narrows a feed to an explicit set of departments. Empty means "every department the
+    /// caller belongs to" — the whole point of the multi-department feed.
+    /// </summary>
+    private static List<GetUnifiedRequestDto> ApplyDepartmentIdsFilter(List<GetUnifiedRequestDto> requests, List<Guid>? departmentIds)
+    {
+        var wanted = (departmentIds ?? new List<Guid>()).Where(id => id != Guid.Empty).ToList();
+        if (wanted.Count == 0) return requests;
+
+        return requests
+            .Where(r => r.DepartmentId.HasValue && wanted.Contains(r.DepartmentId.Value))
+            .ToList();
+    }
+
+    /// <summary>Per-department breakdown of a feed, for department chips/filters on the client.</summary>
+    private List<RequestDepartmentSummaryDto> BuildDepartmentSummaries(
+        List<GetUnifiedRequestDto> requests,
+        CurrentUserDepartmentContext context)
+    {
+        return requests
+            .GroupBy(r => r.DepartmentId)
+            .Select(g =>
+            {
+                var sample = g.First();
+                return new RequestDepartmentSummaryDto
+                {
+                    DepartmentId      = g.Key,
+                    DepartmentNameEn  = sample.DepartmentNameEn ?? sample.Department?.nameEn,
+                    DepartmentNameAr  = sample.DepartmentNameAr ?? sample.Department?.nameAr,
+                    BranchId          = sample.BranchId,
+                    BranchNameEn      = sample.BranchNameEn,
+                    BranchNameAr      = sample.BranchNameAr,
+                    MyRoleInDepartment = g.Key.HasValue && context.RoleByDepartment.ContainsKey(g.Key.Value)
+                        ? context.RoleByDepartment[g.Key.Value]
+                        : null,
+                    IsMyDepartment    = g.Key.HasValue && context.DepartmentIds.Contains(g.Key.Value),
+                    Count             = g.Count(),
+                    AssignedToMeCount = g.Count(r => r.IsAssignedToMe),
+                    CreatedByMeCount  = g.Count(r => r.IsCreatedByMe)
+                };
+            })
+            .OrderByDescending(s => s.Count)
+            .ThenBy(s => s.DepartmentNameEn)
+            .ToList();
+    }
+
+    // ---------------- MY DEPARTMENTS ----------------
+    public async Task<List<MyDepartmentDto>> GetMyDepartmentsAsync(CancellationToken cancellationToken = default)
+    {
+        var context = await GetCurrentUserDepartmentContextAsync(cancellationToken);
+        if (context.DepartmentIds.Count == 0)
+            return new List<MyDepartmentDto>();
+
+        var departments = await LoadDepartmentInfoAsync(context.DepartmentIds, cancellationToken);
+
+        var result = new List<MyDepartmentDto>();
+        foreach (var departmentId in context.DepartmentIds)
+        {
+            departments.TryGetValue(departmentId, out var info);
+            result.Add(new MyDepartmentDto
+            {
+                DepartmentId   = departmentId,
+                NameEn         = info?.NameEn,
+                NameAr         = info?.NameAr,
+                BranchId       = info?.BranchId,
+                BranchNameEn   = info?.BranchNameEn,
+                BranchNameAr   = info?.BranchNameAr,
+                MyRole         = context.RoleByDepartment.TryGetValue(departmentId, out var role) ? role : null,
+                IsTeamLead     = context.TeamLeadDepartmentIds.Contains(departmentId),
+                HasTeamLead    = await DepartmentHasTeamLeadAsync(departmentId)
+            });
+        }
+
+        return result.OrderBy(d => d.NameEn).ToList();
+    }
 
     public async Task<PaginatedList<GetUnifiedRequestDto>> GetCreatedRequestOrapplaied(EngineerRequestParticipationFilterDto filter, CancellationToken cancellationToken = default)
     {
@@ -1696,8 +2637,20 @@ public class EngineerRequestService : IEngineerRequestService
 
             if (engineer == null)
             {
-                // Return only engineer requests if user not found (shouldn't happen but be safe)
-                return engineerRequestsUnified;
+                // Admins have no Engineer record — return engineer requests only, still labelled
+                // with their department/branch so the list reads the same for every caller.
+                var adminItems = engineerRequestsUnified.Items.ToList();
+                var adminContext = await GetCurrentUserDepartmentContextAsync(cancellationToken);
+                await EnrichWithUserContextAsync(adminItems, adminContext, cancellationToken);
+                adminItems = ApplyDepartmentIdsFilter(adminItems, filter.DepartmentIds);
+                adminItems = ApplyParticipationScope(adminItems, filter.Scope);
+
+                var adminSorted = adminItems.OrderByDescending(r => r.CreatedDate).ToList();
+                return new PaginatedList<GetUnifiedRequestDto>(
+                    adminSorted.Skip((filter.PageIndex - 1) * filter.PageSize).Take(filter.PageSize).ToList(),
+                    adminSorted.Count,
+                    filter.PageIndex,
+                    filter.PageSize);
             }
 
             var allUnifiedRequests = engineerRequestsUnified.Items.ToList();
@@ -1722,6 +2675,14 @@ public class EngineerRequestService : IEngineerRequestService
                     .Where(r => string.Equals(r.RequestType, filter.RequestType, StringComparison.OrdinalIgnoreCase))
                     .ToList();
             }
+
+            // Label every row with its department/branch and why the caller sees it — the feed
+            // spans all of the caller's departments, so each row has to say where it came from.
+            var context = await GetCurrentUserDepartmentContextAsync(cancellationToken);
+            await EnrichWithUserContextAsync(allUnifiedRequests, context, cancellationToken);
+
+            allUnifiedRequests = ApplyDepartmentIdsFilter(allUnifiedRequests, filter.DepartmentIds);
+            allUnifiedRequests = ApplyParticipationScope(allUnifiedRequests, filter.Scope);
 
             // Sort by CreatedDate descending
             var sortedRequests = allUnifiedRequests.OrderByDescending(r => r.CreatedDate).ToList();
@@ -1861,22 +2822,24 @@ public class EngineerRequestService : IEngineerRequestService
         }
         else if (engineer != null)
         {
-            bool isTeamLead = teamLeadDeptIds.Any();
+            if (allEngineerDeptIds.Any())
+            {
+                // Visibility is decided per department, not from one "active" department, so a
+                // user who belongs to several departments sees every department's work in one
+                // feed. Departments they lead and departments they are a member of are both in
+                // scope at the same time (the uniform-role rule normally makes them the same
+                // kind, but legacy accounts can still be mixed).
+                var memberDeptIds = allEngineerDeptIds.Where(d => !teamLeadDeptIds.Contains(d)).ToList();
 
-            if (isTeamLead)
-            {
-                // TeamLead: see all requests in their lead-departments + assigned to them + created by them
-                query = query.Where(r =>
-                    (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
-                    || r.assignToId == engineer.Id
-                    || r.EngineerId == engineer.Id);
-            }
-            else if (allEngineerDeptIds.Any())
-            {
-                // Office/Site engineer with departments � bulk fetch teamlead status for all their depts at once
+                // Anything raised by the team they lead, wherever it was raised to. Without this a
+                // Site team lead sees none of their own engineers' requests, because those requests
+                // belong to the department they were sent to.
+                var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
+
+                // Bulk fetch teamlead status for the member-departments at once
                 var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
                                                  join role in _db.Roles on ed.RoleId equals role.Id
-                                                 where allEngineerDeptIds.Contains(ed.DepartmentId)
+                                                 where memberDeptIds.Contains(ed.DepartmentId)
                                                        && role.Name == RoleNames.Teamleadengineer
                                                  select ed.DepartmentId)
                                                 .Distinct()
@@ -1886,7 +2849,7 @@ public class EngineerRequestService : IEngineerRequestService
                 var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
                                                    join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
                                                    join role in _db.Roles on userRole.RoleId equals role.Id
-                                                   where allEngineerDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
+                                                   where memberDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
                                                          && role.Name == RoleNames.Teamleadengineer
                                                    select eng.DepartmentId!.Value)
                                                   .Distinct()
@@ -1895,15 +2858,20 @@ public class EngineerRequestService : IEngineerRequestService
                 foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
                     deptIdsWithTeamLead.Add(id);
 
-                var deptsWithoutTeamLead = allEngineerDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
-                var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => allEngineerDeptIds.Contains(d)).ToList();
+                var deptsWithoutTeamLead = memberDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
+                var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
 
                 query = query.Where(r =>
-                    // Depts without teamlead: see unassigned + assigned to them
-                    (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
+                    // Depts they lead: see everything in the department
+                    (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
+                    // Raised by their own team, wherever it went
+                    || (r.EngineerId.HasValue && teamMemberIds.Contains(r.EngineerId.Value))
+                    // Member depts without teamlead: see unassigned + assigned to them
+                    || (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
                         && (r.assignToId == null || r.assignToId == Guid.Empty || r.assignToId == engineer.Id))
-                    // Depts with teamlead: only see assigned to them
+                    // Member depts with teamlead: only see assigned to them
                     || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.assignToId == engineer.Id)
+                    // Always: assigned to them or created by them, whatever the department
                     || r.assignToId == engineer.Id
                     || r.EngineerId == engineer.Id);
             }
@@ -1954,6 +2922,7 @@ public class EngineerRequestService : IEngineerRequestService
                 nameEn = r.Status.nameEn,
                 nameAr = r.Status.nameAr,
                 Code = r.Status.Code,
+                Kind = r.Status.Kind,
                 orderNumber = r.Status.orderNumber,
                 iconName = r.Status.iconName
             },
@@ -2208,7 +3177,7 @@ public class EngineerRequestService : IEngineerRequestService
             },
             NeedsAcknowledgment = r.NeedsAcknowledgment,
             StatusId = r.StatusId,
-            Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
+            Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, Kind = r.Status.Kind, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
             Notes = r.Notes,
             CreatedDate = r.CreatedDate,
             SourceProjectId = r.SourceProjectId,
@@ -2323,8 +3292,6 @@ public class EngineerRequestService : IEngineerRequestService
                 teamLeadDeptIds = teamLeadDeptIds.Where(d => d == filter.DepartmentId.Value).ToList();
             }
 
-            bool isTeamLead = teamLeadDeptIds.Any();
-
             // Is this engineer in any department with NotifyAfterLaborApprove = true?
             var isInNotifyLaborDept = await _db.EngineerDepartments
                 .AnyAsync(ed => ed.EngineerId == engineer.Id && ed.Department!.NotifyAfterLaborApprove && !ed.Department.IsDeleted, cancellationToken);
@@ -2332,71 +3299,72 @@ public class EngineerRequestService : IEngineerRequestService
                 isInNotifyLaborDept = await _db.Departmentes
                     .AnyAsync(d => d.Id == engineer.DepartmentId.Value && d.NotifyAfterLaborApprove && !d.IsDeleted, cancellationToken);
 
-            if (isTeamLead)
+            // Departments this engineer belongs to (via EngineerDepartments + legacy DepartmentId)
+            var allEngineerDeptIds = await _db.EngineerDepartments
+                .Where(ed => ed.EngineerId == engineer.Id)
+                .Select(ed => ed.DepartmentId)
+                .ToListAsync(cancellationToken);
+
+            if (engineer.DepartmentId.HasValue && !allEngineerDeptIds.Contains(engineer.DepartmentId.Value))
+                allEngineerDeptIds.Add(engineer.DepartmentId.Value);
+
+            if (filter.DepartmentId.HasValue && filter.DepartmentId.Value != Guid.Empty)
+                allEngineerDeptIds = allEngineerDeptIds.Where(d => d == filter.DepartmentId.Value).ToList();
+
+            if (allEngineerDeptIds.Any())
             {
+                // Decided per department so that leading one department and being a member of
+                // another are both in scope in the same feed.
+                var memberDeptIds = allEngineerDeptIds.Where(d => !teamLeadDeptIds.Contains(d)).ToList();
+
+                // Sheets raised by their own team, wherever they were raised to — a site team
+                // lead's supervisors record attendance against other departments.
+                var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
+
+                // Bulk fetch which of the member departments have a team lead (someone else)
+                var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
+                                                 join role in _db.Roles on ed.RoleId equals role.Id
+                                                 where memberDeptIds.Contains(ed.DepartmentId)
+                                                       && role.Name == RoleNames.Teamleadengineer
+                                                 select ed.DepartmentId)
+                                                .Distinct()
+                                                .ToListAsync(cancellationToken);
+
+                var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
+                                                   join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                                                   join role in _db.Roles on userRole.RoleId equals role.Id
+                                                   where memberDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
+                                                         && role.Name == RoleNames.Teamleadengineer
+                                                   select eng.DepartmentId!.Value)
+                                                  .Distinct()
+                                                  .ToListAsync(cancellationToken);
+
+                foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
+                    deptIdsWithTeamLead.Add(id);
+
+                var deptsWithoutTeamLead = memberDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
+                var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
+
                 query = query.Where(r =>
+                    // Depts they lead: everything in the department
                     (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
+                    // Raised by their own team, wherever it went
+                    || (r.SupervisorId.HasValue && teamMemberIds.Contains(r.SupervisorId.Value))
+                    // Member depts without a team lead: unassigned requests are visible to the whole department
+                    || (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
+                        && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineer.Id))
+                    // Member depts with a team lead: only visible once assigned to this engineer
+                    || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineer.Id)
                     || r.AssignedToId == engineer.Id
                     || r.SupervisorId == engineer.Id
                     || (isInNotifyLaborDept && r.StatusId == s.Completed));
             }
             else
             {
-                // Departments this engineer belongs to (via EngineerDepartments + legacy DepartmentId)
-                var allEngineerDeptIds = await _db.EngineerDepartments
-                    .Where(ed => ed.EngineerId == engineer.Id)
-                    .Select(ed => ed.DepartmentId)
-                    .ToListAsync(cancellationToken);
-
-                if (engineer.DepartmentId.HasValue && !allEngineerDeptIds.Contains(engineer.DepartmentId.Value))
-                    allEngineerDeptIds.Add(engineer.DepartmentId.Value);
-
-                if (filter.DepartmentId.HasValue && filter.DepartmentId.Value != Guid.Empty)
-                    allEngineerDeptIds = allEngineerDeptIds.Where(d => d == filter.DepartmentId.Value).ToList();
-
-                if (allEngineerDeptIds.Any())
-                {
-                    // Bulk fetch which of these departments have a team lead (someone else)
-                    var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                                     join role in _db.Roles on ed.RoleId equals role.Id
-                                                     where allEngineerDeptIds.Contains(ed.DepartmentId)
-                                                           && role.Name == RoleNames.Teamleadengineer
-                                                     select ed.DepartmentId)
-                                                    .Distinct()
-                                                    .ToListAsync(cancellationToken);
-
-                    var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                                       join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                                       join role in _db.Roles on userRole.RoleId equals role.Id
-                                                       where allEngineerDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                             && role.Name == RoleNames.Teamleadengineer
-                                                       select eng.DepartmentId!.Value)
-                                                      .Distinct()
-                                                      .ToListAsync(cancellationToken);
-
-                    foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
-                        deptIdsWithTeamLead.Add(id);
-
-                    var deptsWithoutTeamLead = allEngineerDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
-                    var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => allEngineerDeptIds.Contains(d)).ToList();
-
-                    query = query.Where(r =>
-                        // Depts without a team lead: unassigned requests are visible to the whole department
-                        (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
-                            && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineer.Id))
-                        // Depts with a team lead: only visible once assigned to this engineer
-                        || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineer.Id)
-                        || r.AssignedToId == engineer.Id
-                        || r.SupervisorId == engineer.Id
-                        || (isInNotifyLaborDept && r.StatusId == s.Completed));
-                }
-                else
-                {
-                    query = query.Where(r =>
-                        r.SupervisorId == engineer.Id
-                        || r.AssignedToId == engineer.Id
-                        || (isInNotifyLaborDept && r.StatusId == s.Completed));
-                }
+                query = query.Where(r =>
+                    r.SupervisorId == engineer.Id
+                    || r.AssignedToId == engineer.Id
+                    || (isInNotifyLaborDept && r.StatusId == s.Completed));
             }
         }
         // Admin/SuperAdmin: sees all requests (only filtered by data params above)
@@ -2448,7 +3416,7 @@ public class EngineerRequestService : IEngineerRequestService
                 nameAr = r.AssignedTo.nameAr 
             },
             StatusId = r.StatusId,
-            Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
+            Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, Kind = r.Status.Kind, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
             Notes = r.Notes,
             CreatedDate = r.CreatedDate,
             SiteName = r.SiteName,
@@ -2556,65 +3524,64 @@ public class EngineerRequestService : IEngineerRequestService
                 isInNotifyFCDept = await _db.Departmentes
                     .AnyAsync(d => d.Id == engineer.DepartmentId.Value && d.NotifyAfterFinancialClearanceApprove && !d.IsDeleted, cancellationToken);
 
-            if (teamLeadDeptIds.Any())
+            // Departments this engineer belongs to (via EngineerDepartments + legacy DepartmentId)
+            var allEngineerDeptIds = await _db.EngineerDepartments
+                .Where(ed => ed.EngineerId == engineer.Id)
+                .Select(ed => ed.DepartmentId)
+                .ToListAsync(cancellationToken);
+
+            if (engineer.DepartmentId.HasValue && !allEngineerDeptIds.Contains(engineer.DepartmentId.Value))
+                allEngineerDeptIds.Add(engineer.DepartmentId.Value);
+
+            if (allEngineerDeptIds.Any())
             {
+                // Decided per department so that leading one department and being a member of
+                // another are both in scope in the same feed.
+                var memberDeptIds = allEngineerDeptIds.Where(d => !teamLeadDeptIds.Contains(d)).ToList();
+
+                // Clearances raised by their own team, wherever they were raised to.
+                var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
+
+                var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
+                                                 join role in _db.Roles on ed.RoleId equals role.Id
+                                                 where memberDeptIds.Contains(ed.DepartmentId)
+                                                       && role.Name == RoleNames.Teamleadengineer
+                                                 select ed.DepartmentId)
+                                                .Distinct()
+                                                .ToListAsync(cancellationToken);
+
+                var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
+                                                   join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                                                   join role in _db.Roles on userRole.RoleId equals role.Id
+                                                   where memberDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
+                                                         && role.Name == RoleNames.Teamleadengineer
+                                                   select eng.DepartmentId!.Value)
+                                                  .Distinct()
+                                                  .ToListAsync(cancellationToken);
+
+                foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
+                    deptIdsWithTeamLead.Add(id);
+
+                var deptsWithoutTeamLead = memberDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
+                var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
+
                 query = query.Where(r =>
                     (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
+                    // Raised by their own team, wherever it went
+                    || (r.RequestedById.HasValue && teamMemberIds.Contains(r.RequestedById.Value))
+                    || (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
+                        && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineer.Id))
+                    || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineer.Id)
                     || r.AssignedToId == engineer.Id
                     || r.RequestedById == engineer.Id
                     || (isInNotifyFCDept && r.StatusId == fcStatus.Completed));
             }
             else
             {
-                // Departments this engineer belongs to (via EngineerDepartments + legacy DepartmentId)
-                var allEngineerDeptIds = await _db.EngineerDepartments
-                    .Where(ed => ed.EngineerId == engineer.Id)
-                    .Select(ed => ed.DepartmentId)
-                    .ToListAsync(cancellationToken);
-
-                if (engineer.DepartmentId.HasValue && !allEngineerDeptIds.Contains(engineer.DepartmentId.Value))
-                    allEngineerDeptIds.Add(engineer.DepartmentId.Value);
-
-                if (allEngineerDeptIds.Any())
-                {
-                    var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                                     join role in _db.Roles on ed.RoleId equals role.Id
-                                                     where allEngineerDeptIds.Contains(ed.DepartmentId)
-                                                           && role.Name == RoleNames.Teamleadengineer
-                                                     select ed.DepartmentId)
-                                                    .Distinct()
-                                                    .ToListAsync(cancellationToken);
-
-                    var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                                       join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                                       join role in _db.Roles on userRole.RoleId equals role.Id
-                                                       where allEngineerDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                             && role.Name == RoleNames.Teamleadengineer
-                                                       select eng.DepartmentId!.Value)
-                                                      .Distinct()
-                                                      .ToListAsync(cancellationToken);
-
-                    foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
-                        deptIdsWithTeamLead.Add(id);
-
-                    var deptsWithoutTeamLead = allEngineerDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
-                    var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => allEngineerDeptIds.Contains(d)).ToList();
-
-                    query = query.Where(r =>
-                        (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
-                            && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineer.Id))
-                        || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineer.Id)
-                        || r.AssignedToId == engineer.Id
-                        || r.RequestedById == engineer.Id
-                        || (isInNotifyFCDept && r.StatusId == fcStatus.Completed));
-                }
-                else
-                {
-                    query = query.Where(r =>
-                        r.RequestedById == engineer.Id
-                        || r.AssignedToId == engineer.Id
-                        || (isInNotifyFCDept && r.StatusId == fcStatus.Completed));
-                }
+                query = query.Where(r =>
+                    r.RequestedById == engineer.Id
+                    || r.AssignedToId == engineer.Id
+                    || (isInNotifyFCDept && r.StatusId == fcStatus.Completed));
             }
         }
 
@@ -2659,7 +3626,7 @@ public class EngineerRequestService : IEngineerRequestService
                 nameAr = r.AssignedTo.nameAr
             },
             StatusId = r.StatusId,
-            Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
+            Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, Kind = r.Status.Kind, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
             Notes = r.Notes,
             CreatedDate = r.CreatedDate,
             DepartmentId = r.DepartmentId,
@@ -2726,12 +3693,18 @@ public class EngineerRequestService : IEngineerRequestService
         var empty = new GetRequestsByStatusResponseDto { PageNumber = filter.PageIndex, PageSize = filter.PageSize };
         try
         {
-            // Reuse the unified helpers with a status filter — mirrors GetCreatedRequestOrapplaied
+            // Reuse the unified helpers with a status filter — mirrors GetCreatedRequestOrapplaied.
+            // DepartmentId stays optional: with nothing passed the feed covers every department
+            // the caller belongs to, so they never have to switch department to see their work.
             var participationFilter = new EngineerRequestParticipationFilterDto
             {
-                PageIndex  = 1,
-                PageSize   = int.MaxValue,
-                StatusId   = filter.StatusId
+                PageIndex    = 1,
+                PageSize     = int.MaxValue,
+                StatusId     = filter.StatusId,
+                DepartmentId = filter.DepartmentId,
+                BranchId     = filter.BranchId,
+                ProjectId    = filter.ProjectId,
+                AssignToId   = filter.AssignToId
             };
 
             // EngineerRequests (role-filtered, includes InternalRequest rows)
@@ -2754,6 +3727,18 @@ public class EngineerRequestService : IEngineerRequestService
                 var financial = await GetFinancialClearancesForUnifiedAsync(engineer, participationFilter, cancellationToken);
                 all.AddRange(financial);
             }
+
+            // Label each row with its department/branch and why it is visible, then apply the
+            // optional narrowing filters. Counts below are taken after filtering so the summary
+            // always matches the items.
+            var context = await GetCurrentUserDepartmentContextAsync(cancellationToken);
+            await EnrichWithUserContextAsync(all, context, cancellationToken);
+
+            if (!string.IsNullOrWhiteSpace(filter.RequestType))
+                all = all.Where(r => string.Equals(r.RequestType, filter.RequestType, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            all = ApplyDepartmentIdsFilter(all, filter.DepartmentIds);
+            all = ApplyParticipationScope(all, filter.Scope);
 
             all = all.OrderByDescending(r => r.CreatedDate).ToList();
 
@@ -2783,7 +3768,10 @@ public class EngineerRequestService : IEngineerRequestService
                 EngineerRequestCount    = erCount,
                 TransferCount           = transferCount,
                 LaborCount              = laborCount,
-                FinancialClearanceCount = financialCount
+                FinancialClearanceCount = financialCount,
+                AssignedToMeCount       = all.Count(r => r.IsAssignedToMe),
+                CreatedByMeCount        = all.Count(r => r.IsCreatedByMe),
+                DepartmentSummaries     = BuildDepartmentSummaries(all, context)
             };
         }
         catch (Exception ex)
@@ -2885,22 +3873,31 @@ public class EngineerRequestService : IEngineerRequestService
                 allEngineerDeptIds.Add(engineer.DepartmentId.Value);
         }
 
-        bool isTeamLead = teamLeadDeptIds.Any();
         bool isSiteEngineerForTransfer = roles.Any(r => r.Equals(RoleNames.Siteengineer, StringComparison.OrdinalIgnoreCase));
 
-        // Computed once and reused across EngineerRequest/Labor/Financial counts below: for a
-        // non-team-lead engineer, which of their departments have no team lead at all (→ unassigned
-        // requests there are visible to the whole department) vs. have a team lead (→ only assigned).
+        // Computed once and reused across EngineerRequest/Labor/Financial counts below. Split per
+        // department rather than per user, so that leading one department and being a member of
+        // another both count: departments the engineer is only a member of are classified by
+        // whether they have a team lead at all (→ unassigned requests there are visible to the
+        // whole department) or not (→ only assigned ones).
+        var memberDeptIds = allEngineerDeptIds.Where(d => !teamLeadDeptIds.Contains(d)).ToList();
+
+        // Raised by the team they lead, wherever it went — must mirror the feeds, otherwise the
+        // badge counts and the lists they open disagree.
+        var teamMemberIds = isAdmin
+            ? new List<Guid>()
+            : await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineerId, default);
+
         var deptsWithoutTeamLead = new List<Guid>();
         var deptsWithTeamLead = new List<Guid>();
-        if (!isAdmin && !isTeamLead && allEngineerDeptIds.Any())
+        if (!isAdmin && memberDeptIds.Any())
         {
-            foreach (var deptId in allEngineerDeptIds)
+            foreach (var deptId in memberDeptIds)
             {
                 if (!await DepartmentHasTeamLeadAsync(deptId))
                     deptsWithoutTeamLead.Add(deptId);
             }
-            deptsWithTeamLead = allEngineerDeptIds.Where(d => !deptsWithoutTeamLead.Contains(d)).ToList();
+            deptsWithTeamLead = memberDeptIds.Where(d => !deptsWithoutTeamLead.Contains(d)).ToList();
         }
 
         // ── EngineerRequest count (all types — same visibility as GetRequestsByStatusForEngineerAsync) ──
@@ -2909,17 +3906,12 @@ public class EngineerRequestService : IEngineerRequestService
 
         if (!isAdmin)
         {
-            if (isTeamLead)
+            if (allEngineerDeptIds.Any())
             {
                 baseQuery = baseQuery.Where(er =>
                     (er.DepartmentId.HasValue && teamLeadDeptIds.Contains(er.DepartmentId.Value))
-                    || er.assignToId == engineerId
-                    || er.EngineerId == engineerId);
-            }
-            else if (allEngineerDeptIds.Any())
-            {
-                baseQuery = baseQuery.Where(er =>
-                    (er.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(er.DepartmentId.Value)
+                    || (er.EngineerId.HasValue && teamMemberIds.Contains(er.EngineerId.Value))
+                    || (er.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(er.DepartmentId.Value)
                         && (er.assignToId == null || er.assignToId == Guid.Empty || er.assignToId == engineerId))
                     || (er.DepartmentId.HasValue && deptsWithTeamLead.Contains(er.DepartmentId.Value) && er.assignToId == engineerId)
                     || er.assignToId == engineerId
@@ -3030,17 +4022,12 @@ public class EngineerRequestService : IEngineerRequestService
 
         if (!isAdmin)
         {
-            if (isTeamLead)
+            if (allEngineerDeptIds.Any())
             {
                 laborQuery = laborQuery.Where(r =>
                     (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
-                    || r.AssignedToId == engineerId
-                    || r.SupervisorId == engineerId);
-            }
-            else if (allEngineerDeptIds.Any())
-            {
-                laborQuery = laborQuery.Where(r =>
-                    (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
+                    || (r.SupervisorId.HasValue && teamMemberIds.Contains(r.SupervisorId.Value))
+                    || (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
                         && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineerId))
                     || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineerId)
                     || r.AssignedToId == engineerId
@@ -3079,17 +4066,12 @@ public class EngineerRequestService : IEngineerRequestService
 
         if (!isAdmin)
         {
-            if (isTeamLead)
+            if (allEngineerDeptIds.Any())
             {
                 financialQuery = financialQuery.Where(r =>
                     (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
-                    || r.AssignedToId == engineerId
-                    || r.RequestedById == engineerId);
-            }
-            else if (allEngineerDeptIds.Any())
-            {
-                financialQuery = financialQuery.Where(r =>
-                    (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
+                    || (r.RequestedById.HasValue && teamMemberIds.Contains(r.RequestedById.Value))
+                    || (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
                         && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineerId))
                     || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineerId)
                     || r.AssignedToId == engineerId
@@ -3129,21 +4111,27 @@ public class EngineerRequestService : IEngineerRequestService
 
         var statuses = await _db.Statuses
             .AsNoTracking()
-            .Select(s => new StatusKeywordProjection(s.Id, s.nameEn, s.nameAr, s.Code))
+            .Select(s => new StatusKindProjection(s.Id, s.Kind, s.nameEn, s.nameAr, s.Code))
             .ToListAsync(cancellationToken);
 
-        var inProgressStatusId = FindStatusIdByKeywords(statuses, InProgressKeywords);
-        var delayedStatusId = FindStatusIdByKeywords(statuses, DelayedKeywords);
-        var completedStatusIds = ExtractStatusIds(statuses, CompletedKeywords);
-        var newPendingStatusIds = ExtractStatusIds(statuses, NewPendingKeywords);
+        var inProgressStatusId = FindStatusIdByKind(statuses, StatusKinds.InProgress);
+        var delayedStatusId = FindStatusIdByKind(statuses, StatusKinds.Delayed);
+        var completedStatusIds = ExtractStatusIds(statuses, StatusKinds.Completed);
+        var newPendingStatusIds = ExtractStatusIds(statuses, StatusKinds.New);
 
         var activities = new List<EngineerRequestActivite>();
+
+        // Workflow-driven requests are excluded from both automatic status moves below. Their
+        // status belongs to the stage they are sitting at, so shifting it on a timer would leave
+        // the request showing a status its stage does not map to, and would fake an approval that
+        // nobody gave. Date tracking for those requests is reporting only.
 
         // Move requests to InProgress when they have planning dates.
         // This covers requests whose start date has arrived and also requests with future planned dates.
         if (inProgressStatusId.HasValue && newPendingStatusIds.Count > 0)
         {
             var startCandidates = await _db.EngineerRequests
+                .Where(r => r.CurrentStageId == null)
                 .Where(r => r.startDate.HasValue
                             || (r.endDate.HasValue && r.endDate.Value > now))
                 .Where(r => newPendingStatusIds.Contains(r.StatusId))
@@ -3171,6 +4159,7 @@ public class EngineerRequestService : IEngineerRequestService
             var startOfToday = now.Date;
 
             var delayCandidates = await _db.EngineerRequests
+                .Where(r => r.CurrentStageId == null)
                 .Where(r => r.endDate.HasValue
                             && r.endDate.Value < startOfToday
                             && r.StatusId == inProgressStatusId.Value
@@ -3204,34 +4193,16 @@ public class EngineerRequestService : IEngineerRequestService
         };
     }
 
-    private static Guid? FindStatusIdByKeywords(IEnumerable<StatusKeywordProjection> statuses, string[] keywords)
+    private static Guid? FindStatusIdByKind(IEnumerable<StatusKindProjection> statuses, string kind)
+        => statuses.FirstOrDefault(s => s.Is(kind))?.Id;
+
+    private static HashSet<Guid> ExtractStatusIds(IEnumerable<StatusKindProjection> statuses, string kind)
+        => statuses.Where(s => s.Is(kind)).Select(s => s.Id).ToHashSet();
+
+    private sealed record StatusKindProjection(Guid Id, string? Kind, string? NameEn, string? NameAr, string? Code)
     {
-        return statuses
-            .FirstOrDefault(s => HasKeyword(s.Code, keywords)
-                              || HasKeyword(s.NameEn, keywords)
-                              || HasKeyword(s.NameAr, keywords))?.Id;
+        public bool Is(string kind) => StatusKindResolver.Is(kind, Kind, Code, NameEn, NameAr);
     }
-
-    private static HashSet<Guid> ExtractStatusIds(IEnumerable<StatusKeywordProjection> statuses, string[] keywords)
-    {
-        return statuses
-            .Where(s => HasKeyword(s.Code, keywords)
-                     || HasKeyword(s.NameEn, keywords)
-                     || HasKeyword(s.NameAr, keywords))
-            .Select(s => s.Id)
-            .ToHashSet();
-    }
-
-    private static bool HasKeyword(string? value, string[] keywords)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-            return false;
-
-        var normalized = value.Trim().ToLowerInvariant();
-        return keywords.Any(keyword => normalized.Contains(keyword));
-    }
-
-    private sealed record StatusKeywordProjection(Guid Id, string? NameEn, string? NameAr, string? Code);
 
     public async Task<ErrorOr<bool>> ConfirmDeliveryDateAsync(Guid requestId)
     {
@@ -3253,9 +4224,6 @@ public class EngineerRequestService : IEngineerRequestService
     }
 
     // ===== GOODS RECEIPT =====
-
-    private static readonly string[] PurchaseClosedKeywords =
-        { "closed", "completed", "complete", "done", "finished", "finish" };
 
     /// <summary>
     /// Matches submitted goods-receipt line items against a request's <see cref="EngineerRequestSpecialFieldItem"/> rows
@@ -3302,7 +4270,16 @@ public class EngineerRequestService : IEngineerRequestService
                 continue;
             }
 
-            match.ReceivedQuantity = Math.Max(0, Math.Min(submitted.ReceivedQuantity, match.Quantity));
+            // An item a review struck off was never ordered, so nothing can be received against it.
+            if (match.IsExcluded)
+            {
+                match.ReceivedQuantity = 0;
+                continue;
+            }
+
+            // Clamp against what was *approved*, not what was originally requested — after a Cost
+            // Control review the approved figure is what the supplier was asked for.
+            match.ReceivedQuantity = Math.Max(0, Math.Min(submitted.ReceivedQuantity, match.EffectiveQuantity));
         }
 
         return unresolved;
@@ -3332,9 +4309,21 @@ public class EngineerRequestService : IEngineerRequestService
                 continue;
             }
 
+            // A row a review struck off was never ordered, so nothing can be received against it.
+            if (match.IsExcluded)
+            {
+                match.ReceivedQuantity = 0;
+                continue;
+            }
+
             var receivedQty = Math.Max(0, submitted.ReceivedQuantity);
-            match.ReceivedQuantity = int.TryParse(match.value, out var orderedQty)
-                ? Math.Min(receivedQty, orderedQty)
+
+            // An approved quantity set by a review supersedes the submitted value as the ceiling.
+            var orderedQty = match.ApprovedQuantity
+                ?? (int.TryParse(match.value, out var parsed) ? parsed : (int?)null);
+
+            match.ReceivedQuantity = orderedQty.HasValue
+                ? Math.Min(receivedQty, orderedQty.Value)
                 : receivedQty;
         }
 
@@ -3387,28 +4376,43 @@ public class EngineerRequestService : IEngineerRequestService
 
         if (dto.IsConfirmed)
         {
-            // Full or partial receipt confirmed → close the request
-            var closedStatus = await GetPurchaseClosedStatusAsync();
-            if (closedStatus != null)
+            // Full or partial receipt confirmed → close the request.
+            //
+            // A workflow-driven request reaching receipt has already passed its final stage, so
+            // it is carrying that stage's (completed-kind) status. Leaving it alone keeps the
+            // status and the stage agreeing; only the receipt flag needs clearing.
+            if (!request.CurrentStageId.HasValue)
             {
-                newStatusId = closedStatus.Id;
-                request.StatusId = closedStatus.Id;
+                var closedStatus = await GetPurchaseClosedStatusAsync();
+                if (closedStatus != null)
+                {
+                    newStatusId = closedStatus.Id;
+                    request.StatusId = closedStatus.Id;
+                }
             }
             request.NeedsReceiptConfirmation = false;
             actionType = EngineerRequestActionType.ClosedOnReceipt.ToString();
         }
         else if (dto.IsPartialReceipt)
         {
-            // Partial receipt not yet confirmed → return to office engineer (in-progress)
-            var statuses = await _db.Statuses
-                .AsNoTracking()
-                .Select(s => new StatusKeywordProjection(s.Id, s.nameEn, s.nameAr, s.Code))
-                .ToListAsync();
-            var inProgressStatusId = FindStatusIdByKeywords(statuses, InProgressKeywords);
-            if (inProgressStatusId.HasValue)
+            // Partial receipt not yet confirmed → return to office engineer (in-progress).
+            //
+            // For a workflow-driven request the status belongs to its current stage, so moving it
+            // to In Progress would desync the two. It stays on its stage with
+            // NeedsReceiptConfirmation still true, which is what keeps it on that department's
+            // list; sending it further back is the workflow's own return action.
+            if (!request.CurrentStageId.HasValue)
             {
-                newStatusId = inProgressStatusId.Value;
-                request.StatusId = inProgressStatusId.Value;
+                var statuses = await _db.Statuses
+                    .AsNoTracking()
+                    .Select(s => new StatusKindProjection(s.Id, s.Kind, s.nameEn, s.nameAr, s.Code))
+                    .ToListAsync();
+                var inProgressStatusId = FindStatusIdByKind(statuses, StatusKinds.InProgress);
+                if (inProgressStatusId.HasValue)
+                {
+                    newStatusId = inProgressStatusId.Value;
+                    request.StatusId = inProgressStatusId.Value;
+                }
             }
             actionType = EngineerRequestActionType.PartialReceiptPendingReview.ToString();
         }
@@ -3537,16 +4541,13 @@ public class EngineerRequestService : IEngineerRequestService
         return receipts.Select(MapReceiptToDto).ToList();
     }
 
-    private static bool IsPurchaseClosed(Status? status)
-        => status != null && PurchaseClosedKeywords.Any(k =>
-            (status.Code?.Contains(k, StringComparison.OrdinalIgnoreCase) == true) ||
-            (status.nameEn?.Contains(k, StringComparison.OrdinalIgnoreCase) == true) ||
-            (status.nameAr?.Contains(k, StringComparison.OrdinalIgnoreCase) == true));
+    // A purchase request is "closed" once it reaches a Completed-kind status.
+    private static bool IsPurchaseClosed(Status? status) => status.Is(StatusKinds.Completed);
 
     private async Task<Status?> GetPurchaseClosedStatusAsync()
     {
         var statuses = await _db.Statuses.AsNoTracking().ToListAsync();
-        return statuses.FirstOrDefault(s => IsPurchaseClosed(s))
+        return statuses.FirstOrDefault(s => s.Is(StatusKinds.Completed))
                ?? statuses.OrderByDescending(s => s.orderNumber).FirstOrDefault();
     }
 

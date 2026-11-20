@@ -11,7 +11,22 @@ namespace Contracting.Shared.Constants
         public const string LaborAttendance = "LaborAttendance";
         public const string EngineerRequest = "EngineerRequest";
         public const string InternalRequest = "InternalRequest";
+        public const string TransferRequest = "TransferRequest";
 
         public static readonly string[] All = { FinancialClearance, LaborAttendance, EngineerRequest, InternalRequest };
+
+        /// <summary>
+        /// Request types a configurable stage workflow can be attached to. Purchase requests
+        /// (<see cref="EngineerRequest"/> / <see cref="InternalRequest"/>), movement settlements
+        /// (<see cref="TransferRequest"/> / <see cref="LaborAttendance"/>) and financial claims
+        /// (<see cref="FinancialClearance"/>).
+        /// </summary>
+        public static readonly string[] Workflowable =
+        {
+            EngineerRequest, InternalRequest, TransferRequest, LaborAttendance, FinancialClearance
+        };
+
+        public static bool IsWorkflowable(string? requestType)
+            => requestType is not null && Workflowable.Contains(requestType, StringComparer.OrdinalIgnoreCase);
     }
 }

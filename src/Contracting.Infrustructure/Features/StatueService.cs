@@ -31,6 +31,10 @@ namespace Contracting.Infrustructure.Features
         {
             var Status = _mapper.Map<Status>(dto);
 
+            // No kind supplied (older clients): derive the one the old name matching would have
+            // produced, so a status created today behaves exactly as it did before Kind existed.
+            Status.Kind = StatusKindResolver.ResolveKind(dto.Kind, dto.Code, dto.nameEn, dto.nameAr);
+
             await _db.Statuses.AddAsync(Status);
             await _db.SaveChangesAsync();
 
@@ -53,6 +57,11 @@ namespace Contracting.Infrustructure.Features
             Status.orderNumber = dto.orderNumber;
             Status.showInDropdown = dto.showInDropdown;
             Status.iconName = dto.iconName;
+
+            // Only overwrite the kind when the caller actually sent one — a client that does not
+            // know about this field must not blank it out.
+            if (!string.IsNullOrWhiteSpace(dto.Kind))
+                Status.Kind = dto.Kind.Trim();
 
             await _db.SaveChangesAsync();
 

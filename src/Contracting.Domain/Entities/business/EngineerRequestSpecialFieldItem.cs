@@ -14,7 +14,30 @@ namespace Contracting.Domain.Entities.business
         public Guid ConstructionItemId { get; set; }
         public ConstructionItem? ConstructionItem { get; set; }
 
+        /// <summary>What was asked for. Never overwritten by a review — the original request stays auditable.</summary>
         public int Quantity { get; set; }
         public int? ReceivedQuantity { get; set; }
+
+        // ── Cost Control / Finance review ────────────────────────────────────────
+        // A review stage may cut a quantity down or strike an item off. Both are recorded
+        // alongside the original rather than replacing it, so the requester can see what was
+        // changed and why. Downstream stages and goods receipt work from
+        // (ApprovedQuantity ?? Quantity) and skip excluded rows.
+
+        /// <summary>Quantity the review approved. Null = not reviewed, so Quantity stands.</summary>
+        public int? ApprovedQuantity { get; set; }
+
+        /// <summary>Struck off by a review. The row is kept, not deleted.</summary>
+        public bool IsExcluded { get; set; }
+
+        /// <summary>Why the item was excluded — required when <see cref="IsExcluded"/> is set.</summary>
+        public string? ExclusionReason { get; set; }
+
+        public Guid? AdjustedById { get; set; }
+        public Engineer? AdjustedBy { get; set; }
+        public DateTimeOffset? AdjustedAt { get; set; }
+
+        /// <summary>Quantity downstream stages should work from.</summary>
+        public int EffectiveQuantity => ApprovedQuantity ?? Quantity;
     }
 }

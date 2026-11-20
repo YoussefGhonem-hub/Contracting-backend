@@ -72,20 +72,25 @@ public class SwitchDepartmentCommandHandler : IRequestHandler<SwitchDepartmentCo
         if (engineerDepartment is null)
             return Error.Validation("Department.NotAssigned", "Engineer is not assigned to this department.");
 
-        // Update active department
+        // Update active department. This switches the *context* used when creating requests
+        // (default department, branch, currency) — it does not change what the user can see:
+        // the request feeds already cover every department they belong to.
         engineer.DepartmentId = request.DepartmentId;
         await _db.SaveChangesAsync(cancellationToken);
 
-        // Update UserRoles: remove engineer-type roles, add the role for the selected department
-        var engineerRoleNames = new[] { RoleNames.Teamleadengineer, RoleNames.Siteengineer, RoleNames.Officeengineer };
-        var currentRoles = await _userManager.GetRolesAsync(user);
-        var rolesToRemove = currentRoles.Where(r => engineerRoleNames.Contains(r)).ToList();
-        if (rolesToRemove.Any())
-            await _userManager.RemoveFromRolesAsync(user, rolesToRemove);
-
+        // The user's department role is the same in every department, so switching must not
+        // change it. Only add the role when it is missing (legacy accounts set up before the
+        // uniform-role rule).
         var newRoleName = engineerDepartment.Role?.Name;
-        if (!string.IsNullOrEmpty(newRoleName))
-            await _userManager.AddToRoleAsync(user, newRoleName);
+        var currentRoles = await _userManager.GetRolesAsync(user);
+        if (RoleNames.IsDepartmentRole(newRoleName) && !currentRoles.Contains(newRoleName!))
+        {
+            var staleRoles = currentRoles.Where(RoleNames.IsDepartmentRole).ToList();
+            if (staleRoles.Any())
+                await _userManager.RemoveFromRolesAsync(user, staleRoles);
+
+            await _userManager.AddToRoleAsync(user, newRoleName!);
+        }
 
         // Get branch (include Branch for currency)
         var department = await _db.Departmentes

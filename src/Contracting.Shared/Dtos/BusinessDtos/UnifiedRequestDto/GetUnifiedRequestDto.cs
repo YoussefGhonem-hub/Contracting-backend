@@ -35,6 +35,43 @@ namespace Contracting.Shared.BusinessDtos.UnifiedRequestDto
         // Engineer Request specific fields
         public Guid? DepartmentId { get; set; }
         public GetDepartmentDto? Department { get; set; }
+
+        // ── Department / branch context ─────────────────────────────────────────
+        // Flattened so a list row can label "which department is this about?" without
+        // having to dig into the nested Department object (which some request types
+        // only populate partially).
+        public string? DepartmentNameEn { get; set; }
+        public string? DepartmentNameAr { get; set; }
+        public Guid? BranchId { get; set; }
+        public string? BranchNameEn { get; set; }
+        public string? BranchNameAr { get; set; }
+
+        // ── Why does the caller see this request? ───────────────────────────────
+        // A user may belong to several departments at once, so the same feed mixes
+        // requests from all of them. These flags let the client explain each row
+        // instead of forcing the user to switch department to find their work.
+        public bool IsAssignedToMe { get; set; }
+        public bool IsCreatedByMe { get; set; }
+        /// <summary>True when the request's department is one the caller belongs to.</summary>
+        public bool IsMyDepartment { get; set; }
+        /// <summary>Role the caller holds in this request's department (null when not a member).</summary>
+        public string? MyRoleInDepartment { get; set; }
+
+        /// <summary>
+        /// True when this was raised by someone in a department the caller leads. The reason it is
+        /// separate from <see cref="IsMyDepartment"/>: a request belongs to the department it was
+        /// raised *to*, so a site team lead's own team's requests sit in other departments
+        /// entirely. This is what marks them as the lead's team's work.
+        /// </summary>
+        public bool IsRaisedByMyTeam { get; set; }
+
+        /// <summary>Name of the team member who raised it, when <see cref="IsRaisedByMyTeam"/> is true.</summary>
+        public string? RaisedByTeamMemberName { get; set; }
+        /// <summary>
+        /// Primary reason this row is in the caller's feed:
+        /// AssignedToMe | CreatedByMe | TeamLeadOfDepartment | DepartmentMember | Administrator.
+        /// </summary>
+        public string? VisibilityReason { get; set; }
         public Guid? PriorityId { get; set; }
         public GetDropDownPriorityDto? Priority { get; set; }
         public string? RequestTitle { get; set; }

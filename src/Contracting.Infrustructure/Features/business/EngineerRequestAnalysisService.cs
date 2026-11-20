@@ -1,4 +1,5 @@
 ﻿using Contracting.Domain.Entities.business;
+using Contracting.Infrustructure.Extensions.Helpers;
 using Contracting.Infrustructure.Inteface.business;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.BusinessDtos.EngineerRequestAnalysisDtos;
@@ -813,34 +814,15 @@ namespace Contracting.Infrustructure.Features.business
         {
             var statuses = await _db.Statuses.AsNoTracking().ToListAsync(cancellationToken);
 
-            var completedKeywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "completed", "complete", "done", "finished", "finish", "closed"
-            };
-
-            var pendingInfoKeywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "missing information", "missing info", "missing_information"
-            };
-
-            bool HasKeyword(string? value, HashSet<string> keywords)
-            {
-                if (string.IsNullOrWhiteSpace(value)) return false;
-                var normalized = value.Trim().ToLowerInvariant();
-                return keywords.Any(k => normalized.Contains(k));
-            }
-
+            // Keyed off Status.Kind, not the status name — otherwise an admin-defined stage such
+            // as "Review Completed" would be counted as a completed request in the KPIs.
             var completedIds = statuses
-                .Where(s => HasKeyword(s.Code, completedKeywords)
-                         || HasKeyword(s.nameEn, completedKeywords)
-                         || HasKeyword(s.nameAr, completedKeywords))
+                .Where(s => s.Is(StatusKinds.Completed))
                 .Select(s => s.Id)
                 .ToHashSet();
 
             var pendingInfoIds = statuses
-                .Where(s => HasKeyword(s.Code, pendingInfoKeywords)
-                         || HasKeyword(s.nameEn, pendingInfoKeywords)
-                         || HasKeyword(s.nameAr, pendingInfoKeywords))
+                .Where(s => s.Is(StatusKinds.PendingInfo))
                 .Select(s => s.Id)
                 .ToHashSet();
 

@@ -2,6 +2,7 @@
 using Contracting.Shared.BusinessDtos.EngineerRequestActiviteDto;
 using Contracting.Shared.BusinessDtos.EngineerRequestDto;
 using Contracting.Shared.BusinessDtos.PurchaseRequestDto;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Shared.BusinessDtos.UnifiedRequestDto;
 using Contracting.Shared.Common;
 using Contracting.Shared.Dtos;
@@ -46,6 +47,24 @@ namespace Contracting.Infrustructure.Inteface.business
         Task<GetRequestsByStatusResponseDto> GetRequestsByStatusForEngineerAsync(
             GetRequestsByStatusFilterDto filter,
             CancellationToken cancellationToken = default);
+
+        // ── Configurable workflow ──
+        // Where a request stands in its configured stage workflow, and what the caller may do.
+        Task<ErrorOr<RequestWorkflowStateDto>> GetRequestWorkflowStateAsync(
+            Guid requestId, CancellationToken cancellationToken = default);
+
+        // Cost Control / Finance line-item review: requested vs. approved quantity, previously
+        // purchased totals, and excluding undocumented lines.
+        Task<ErrorOr<RequestItemReviewSummaryDto>> GetItemReviewContextAsync(
+            Guid requestId, CancellationToken cancellationToken = default);
+
+        Task<ErrorOr<RequestItemReviewSummaryDto>> ReviewRequestItemsAsync(
+            Guid requestId, ReviewRequestItemsDto dto, CancellationToken cancellationToken = default);
+
+        // Every department the signed-in user belongs to, with the role they hold there.
+        // Lets clients offer a department filter over the unified feed instead of making the
+        // user switch their active department.
+        Task<List<MyDepartmentDto>> GetMyDepartmentsAsync(CancellationToken cancellationToken = default);
 
         // Get request by ID
         Task<GetAllEngineerRequestDto> GetEngineerRequestByIdAsync(Guid requestId);

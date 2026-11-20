@@ -3,10 +3,37 @@ using Contracting.Domain.Entities.master;
 
 namespace Contracting.Domain.Entities.business
 {
-    public class TransferRequest : BaseAuditableEntity
+    public class TransferRequest : BaseAuditableEntity, IWorkflowDrivenRequest
     {
         public string? RequestNumber { get; set; }
         public DateTime RequestDate { get; set; }
+
+        // Transfer requests had no department of their own — the department was derived from
+        // RequestedBy.Department. A stage workflow routes by department, so it needs a real
+        // column. Backfilled from the requester's department by the migration.
+
+        /// <summary>The department that owns this transfer right now — moves as workflow stages advance.</summary>
+        public Guid? DepartmentId { get; set; }
+        public Department? Department { get; set; }
+
+        /// <summary>Department it was originally raised in. Null on pre-workflow rows.</summary>
+        public Guid? OriginDepartmentId { get; set; }
+        public Department? OriginDepartment { get; set; }
+
+        /// <summary>The workflow version this transfer is running. Null = no workflow (legacy behaviour).</summary>
+        public Guid? WorkflowId { get; set; }
+        public RequestWorkflow? Workflow { get; set; }
+
+        /// <summary>The stage it is currently sitting at. Null = no workflow.</summary>
+        public Guid? CurrentStageId { get; set; }
+        public RequestWorkflowStage? CurrentStage { get; set; }
+
+        Guid? IWorkflowDrivenRequest.WorkflowStatusId
+        {
+            get => StatusId;
+            set => StatusId = value;
+        }
+
         public Guid? SourceProjectId { get; set; }
         public Project? SourceProject { get; set; }
         public string? SourceWarehouse { get; set; }

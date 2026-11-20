@@ -3,12 +3,33 @@ using Contracting.Domain.Entities.master;
 
 namespace Contracting.Domain.Entities.business
 {
-    public class FinancialClearance : BaseAuditableEntity
+    public class FinancialClearance : BaseAuditableEntity, IWorkflowDrivenRequest
     {
         public string? ClearanceNumber { get; set; }
         public string? EmployeeName { get; set; }
+
+        /// <summary>The department that owns this clearance right now — moves as workflow stages advance.</summary>
         public Guid? DepartmentId { get; set; }
         public Department? Department { get; set; }
+
+        /// <summary>Department it was originally submitted to. Null on pre-workflow rows.</summary>
+        public Guid? OriginDepartmentId { get; set; }
+        public Department? OriginDepartment { get; set; }
+
+        /// <summary>The workflow version this clearance is running. Null = no workflow (legacy behaviour).</summary>
+        public Guid? WorkflowId { get; set; }
+        public RequestWorkflow? Workflow { get; set; }
+
+        /// <summary>The stage it is currently sitting at. Null = no workflow.</summary>
+        public Guid? CurrentStageId { get; set; }
+        public RequestWorkflowStage? CurrentStage { get; set; }
+
+        Guid? IWorkflowDrivenRequest.WorkflowStatusId
+        {
+            get => StatusId;
+            set => StatusId = value;
+        }
+
         public Guid? ProjectId { get; set; }
         public Project? Project { get; set; }
         public DateTime RequestDate { get; set; }

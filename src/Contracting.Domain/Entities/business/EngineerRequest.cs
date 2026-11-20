@@ -3,12 +3,36 @@ using Contracting.Domain.Entities.master;
 
 namespace Contracting.Domain.Entities.business
 {
-    public class EngineerRequest : BaseAuditableEntity
+    public class EngineerRequest : BaseAuditableEntity, IWorkflowDrivenRequest
     {
         public Guid? ProjectId { get; set; }
         public Project? Project { get; set; }
+
+        /// <summary>
+        /// The department that owns this request right now. When a stage workflow is attached this
+        /// moves as the request advances; <see cref="OriginDepartmentId"/> keeps where it started.
+        /// </summary>
         public Guid? DepartmentId { get; set; }
         public Department? Department { get; set; }
+
+        /// <summary>Department the request was originally submitted to. Null on pre-workflow rows.</summary>
+        public Guid? OriginDepartmentId { get; set; }
+        public Department? OriginDepartment { get; set; }
+
+        /// <summary>The workflow version this request is running. Null = no workflow (legacy behaviour).</summary>
+        public Guid? WorkflowId { get; set; }
+        public RequestWorkflow? Workflow { get; set; }
+
+        /// <summary>The stage the request is currently sitting at. Null = no workflow.</summary>
+        public Guid? CurrentStageId { get; set; }
+        public RequestWorkflowStage? CurrentStage { get; set; }
+
+        Guid? IWorkflowDrivenRequest.WorkflowStatusId
+        {
+            get => StatusId;
+            set { if (value.HasValue) StatusId = value.Value; }
+        }
+
         public Guid? PriorityId { get; set; }
         public Priority? Priority { get; set; }
         public Guid? EngineerId { get; set; }

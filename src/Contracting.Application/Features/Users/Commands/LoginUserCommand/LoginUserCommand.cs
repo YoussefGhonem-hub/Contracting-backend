@@ -85,7 +85,10 @@ public class LoginUserCommandHandler : IRequestHandler<LoginUserCommand, ErrorOr
         // Auto-select department from EngineerDepartments if available
         if (engineer != null && engineer.EngineerDepartments.Any())
         {
-            // Prefer TeamLead department first, then fall back to first department
+            // Prefer TeamLead department first, then fall back to first department.
+            // This only picks the *context* department (branch, currency, default department
+            // when creating a request) — it does not limit what the user can see. The request
+            // feeds cover every department the user belongs to.
             var teamleadDept = engineer.EngineerDepartments
                 .FirstOrDefault(ed => ed.Role?.Name == RoleNames.Teamleadengineer);
             var selectedDept = teamleadDept ?? engineer.EngineerDepartments.First();
@@ -101,15 +104,28 @@ public class LoginUserCommandHandler : IRequestHandler<LoginUserCommand, ErrorOr
                 await _db.SaveChangesAsync(cancellationToken);
             }
 
-            // Sync UserRoles: replace engineer-type roles with the selected department's role
-            var engineerRoleNames = new[] { RoleNames.Teamleadengineer, RoleNames.Siteengineer, RoleNames.Officeengineer };
+            // Sync UserRoles with the role the user holds across their departments. A user has
+            // the same department role everywhere, so this is independent of which department
+            // was picked above; legacy rows with mixed roles resolve to Team Leader, the wider
+            // of the two.
+            var departmentRoleNames = engineer.EngineerDepartments
+                .Select(ed => ed.Role?.Name)
+                .Where(name => RoleNames.IsDepartmentRole(name))
+                .Distinct()
+                .ToList();
+
+            var newRoleName = departmentRoleNames.Contains(RoleNames.Teamleadengineer)
+                ? RoleNames.Teamleadengineer
+                : departmentRoleNames.FirstOrDefault();
+
             var currentRoles = await _userManager.GetRolesAsync(user);
-            var rolesToRemove = currentRoles.Where(r => engineerRoleNames.Contains(r)).ToList();
+            var rolesToRemove = currentRoles
+                .Where(r => RoleNames.IsDepartmentRole(r) && !string.Equals(r, newRoleName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
             if (rolesToRemove.Any())
                 await _userManager.RemoveFromRolesAsync(user, rolesToRemove);
 
-            var newRoleName = selectedDept.Role?.Name;
-            if (!string.IsNullOrEmpty(newRoleName))
+            if (!string.IsNullOrEmpty(newRoleName) && !currentRoles.Contains(newRoleName))
                 await _userManager.AddToRoleAsync(user, newRoleName);
         }
 

@@ -1,6 +1,7 @@
 using Contracting.Domain.Entities.business;
 using Contracting.Domain.Entities.business.enums;
 using Contracting.Domain.Entities.master;
+using Contracting.Shared.Constants;
 using Contracting.Infrustructure.Extensions.Helpers;
 using Contracting.Infrustructure.Inteface.business;
 using Contracting.Infrustructure.Inteface.Helper;
@@ -26,13 +27,15 @@ namespace Contracting.Infrustructure.Features.business
         private readonly Storage.AWS3.Services.IStorageService _storageService;
         private readonly INotificationService _notificationService;
         private readonly ILogger<LaborAttendanceService> _logger;
+        private readonly IRequestWorkflowEngine _workflow;
 
-        public LaborAttendanceService(ApplicationDbContext db, Storage.AWS3.Services.IStorageService storageService, INotificationService notificationService, ILogger<LaborAttendanceService> logger)
+        public LaborAttendanceService(ApplicationDbContext db, Storage.AWS3.Services.IStorageService storageService, INotificationService notificationService, ILogger<LaborAttendanceService> logger, IRequestWorkflowEngine workflow)
         {
             _db = db;
             _storageService = storageService;
             _notificationService = notificationService;
             _logger = logger;
+            _workflow = workflow;
         }
 
         public async Task<ErrorOr<GetLaborAttendanceRequestDto>> CreateAsync(CreateLaborAttendanceRequestDto dto)
@@ -110,6 +113,21 @@ namespace Contracting.Infrustructure.Features.business
                 ToStatusId = s.New,
                 ActionType = "Created"
             });
+
+            // Attach the branch's configured workflow, when there is one. With none configured
+            // nothing changes and the sheet follows the original status ladder.
+            var firstStage = await _workflow.AttachAsync(request, RequestTypeKeys.LaborAttendance);
+            if (firstStage is not null)
+            {
+                request.Activities.Add(new LaborAttendanceActivity
+                {
+                    EngineerId   = engineer?.Id,
+                    FromStatusId = s.New,
+                    ToStatusId   = firstStage.StatusId,
+                    ToStageId    = firstStage.Id,
+                    ActionType   = WorkflowActivityTypes.WorkflowStarted
+                });
+            }
 
             await _db.LaborAttendanceRequests.AddAsync(request);
             await _db.SaveChangesAsync();
@@ -633,6 +651,11 @@ namespace Contracting.Infrustructure.Features.business
             var fromStatusId = request.StatusId;
             Guid toStatusId;
 
+            // Sheets running a configured stage workflow go through the engine instead of the
+            // hard-coded ladder below: the stage decides the status and the owning department.
+            if (request.CurrentStageId.HasValue && WorkflowActions.IsWorkflowAction(dto.ActionType))
+                return await TakeWorkflowActionAsync(id, engineer, dto);
+
             switch (dto.ActionType.ToLower())
             {
                 case "assign":
@@ -934,12 +957,61 @@ namespace Contracting.Infrustructure.Features.business
             return $"LAB-{year}-{(count + 1):D5}";
         }
 
+        /// <summary>
+        /// Approve / return / reject one stage of a configured workflow. The engine owns the rules
+        /// and the authorization; this applies the transition and logs it in this type's own
+        /// activity table.
+        /// </summary>
+        private async Task<ErrorOr<GetLaborAttendanceRequestDto>> TakeWorkflowActionAsync(
+            Guid id,
+            Domain.Entities.master.Engineer? engineer,
+            LaborAttendanceActionDto dto)
+        {
+            // The caller loaded the request AsNoTracking for the read path; the workflow path
+            // mutates it, so re-load it tracked.
+            var request = await _db.LaborAttendanceRequests
+                .FirstOrDefaultAsync(r => r.Id == id && !r.IsDeleted);
+
+            if (request is null)
+                return Error.NotFound("LaborAttendance.NotFound", "Labor attendance request not found.");
+
+            var prepared = await _workflow.PrepareTransitionAsync(
+                request, dto.ActionType, dto.ToStageId, dto.Comments);
+
+            if (prepared.IsError) return prepared.Errors;
+
+            var transition = prepared.Value;
+            _workflow.Apply(request, transition);
+
+            // The sheet moved department, so the previous stage's assignee is no longer the right
+            // owner — it lands in the new department's queue unassigned.
+            if (transition.ToDepartmentId != transition.FromDepartmentId)
+                request.AssignedToId = null;
+
+            _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
+            {
+                LaborAttendanceRequestId = request.Id,
+                EngineerId   = engineer?.Id,
+                FromStatusId = transition.FromStatusId,
+                ToStatusId   = transition.ToStatusId,
+                FromStageId  = transition.FromStageId,
+                ToStageId    = transition.ToStageId,
+                ActionType   = transition.ActivityType,
+                Comments     = transition.Comments
+            });
+
+            await _db.SaveChangesAsync();
+
+            return await GetByIdAsync(request.Id);
+        }
+
         private static GetDropDownStatusDto? MapStatus(Status? s) => s is null ? null : new GetDropDownStatusDto
         {
             Id = s.Id,
             nameEn = s.nameEn,
             nameAr = s.nameAr,
             Code = s.Code,
+            Kind = s.Kind,
             orderNumber = s.orderNumber,
             iconName = s.iconName
         };

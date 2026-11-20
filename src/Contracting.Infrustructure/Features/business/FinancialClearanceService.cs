@@ -6,6 +6,7 @@ using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.BusinessDtos.EngineerRequestNotesDtos;
 using Contracting.Shared.BusinessDtos.FinancialClearanceDto;
 using Contracting.Shared.Common;
+using Contracting.Shared.Constants;
 using Contracting.Shared.CurrentUser;
 using Contracting.Shared.Dtos;
 using Contracting.Shared.Dtos.MasterDtos.DepartmentDtos;
@@ -24,17 +25,20 @@ namespace Contracting.Infrustructure.Features.business
         private readonly Storage.AWS3.Services.IStorageService _storageService;
         private readonly Contracting.Infrustructure.Inteface.Helper.INotificationService _notificationService;
         private readonly ILogger<FinancialClearanceService> _logger;
+        private readonly IRequestWorkflowEngine _workflow;
 
         public FinancialClearanceService(
             ApplicationDbContext db,
             Storage.AWS3.Services.IStorageService storageService,
             Contracting.Infrustructure.Inteface.Helper.INotificationService notificationService,
-            ILogger<FinancialClearanceService> logger)
+            ILogger<FinancialClearanceService> logger,
+            IRequestWorkflowEngine workflow)
         {
             _db = db;
             _storageService = storageService;
             _notificationService = notificationService;
             _logger = logger;
+            _workflow = workflow;
         }
 
         public async Task<ErrorOr<GetFinancialClearanceDto>> CreateAsync(CreateFinancialClearanceDto dto)
@@ -102,6 +106,21 @@ namespace Contracting.Infrustructure.Features.business
                 ToStatusId = s.New,
                 ActionType = "Created"
             });
+
+            // Attach the branch's configured workflow, when there is one. With none configured
+            // nothing changes and the clearance follows the original status ladder.
+            var firstStage = await _workflow.AttachAsync(clearance, RequestTypeKeys.FinancialClearance);
+            if (firstStage is not null)
+            {
+                clearance.Activities.Add(new FinancialClearanceActivity
+                {
+                    EngineerId   = engineer?.Id,
+                    FromStatusId = s.New,
+                    ToStatusId   = firstStage.StatusId,
+                    ToStageId    = firstStage.Id,
+                    ActionType   = WorkflowActivityTypes.WorkflowStarted
+                });
+            }
 
             await _db.FinancialClearances.AddAsync(clearance);
             await _db.SaveChangesAsync();
@@ -553,6 +572,11 @@ namespace Contracting.Infrustructure.Features.business
             Engineer? newlyAssignedEngineer = null;
             var actionLower = dto.ActionType.Trim().ToLower();
 
+            // Clearances running a configured stage workflow go through the engine instead of the
+            // hard-coded ladder below: the stage decides the status and the owning department.
+            if (clearance.CurrentStageId.HasValue && WorkflowActions.IsWorkflowAction(actionLower))
+                return await TakeWorkflowActionAsync(clearance, engineer, dto, actionLower);
+
             switch (actionLower)
             {
                 case "assign":
@@ -725,6 +749,51 @@ namespace Contracting.Infrustructure.Features.business
             await _db.SaveChangesAsync();
 
             await NotifyOnTakeActionAsync(clearance, actionLower, newlyAssignedEngineer);
+
+            return await GetByIdAsync(clearance.Id);
+        }
+
+        /// <summary>
+        /// Approve / return / reject one stage of a configured workflow. The engine owns the rules
+        /// and the authorization; this applies the transition and logs it in this type's own
+        /// activity table.
+        /// </summary>
+        private async Task<ErrorOr<GetFinancialClearanceDto>> TakeWorkflowActionAsync(
+            FinancialClearance clearance,
+            Engineer? engineer,
+            FinancialClearanceActionDto dto,
+            string actionLower)
+        {
+            var prepared = await _workflow.PrepareTransitionAsync(
+                clearance, actionLower, dto.ToStageId, dto.Comments);
+
+            if (prepared.IsError) return prepared.Errors;
+
+            var transition = prepared.Value;
+            _workflow.Apply(clearance, transition);
+
+            // The clearance moved department, so the previous stage's assignee is no longer the
+            // right owner — it lands in the new department's queue unassigned.
+            if (transition.ToDepartmentId != transition.FromDepartmentId)
+                clearance.AssignedToId = null;
+
+            var activity = new FinancialClearanceActivity
+            {
+                FinancialClearanceId = clearance.Id,
+                EngineerId   = engineer?.Id,
+                FromStatusId = transition.FromStatusId,
+                ToStatusId   = transition.ToStatusId,
+                FromStageId  = transition.FromStageId,
+                ToStageId    = transition.ToStageId,
+                ActionType   = transition.ActivityType,
+                Comments     = transition.Comments
+            };
+            activity.MarkAsCreated(CurrentUser.Id ?? Guid.Empty);
+            _db.FinancialClearanceActivities.Add(activity);
+
+            await _db.SaveChangesAsync();
+
+            await NotifyOnTakeActionAsync(clearance, actionLower, null);
 
             return await GetByIdAsync(clearance.Id);
         }
@@ -967,6 +1036,7 @@ namespace Contracting.Infrustructure.Features.business
             nameEn = s.nameEn,
             nameAr = s.nameAr,
             Code = s.Code,
+            Kind = s.Kind,
             orderNumber = s.orderNumber,
             iconName = s.iconName
         };

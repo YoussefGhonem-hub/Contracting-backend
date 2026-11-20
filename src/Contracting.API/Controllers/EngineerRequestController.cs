@@ -9,11 +9,14 @@ using Contracting.Application.Features.Business.EngineerRequest.Command.UpdateEn
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetAllRequestsByDepartment;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetAllInternalRequests;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetEngineerRequestsByFilter;
+using Contracting.Application.Features.Business.EngineerRequest.Query.GetMyDepartments;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetPublicRequestReport;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetRequestActivities;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetRequestById;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetRequestCreatedOrApplyToEngineer;
 using Contracting.Application.Features.Business.EngineerRequest.Query.GetRequestsByStatusForEngineer;
+using Contracting.Application.Features.Business.EngineerRequest.Query.RequestWorkflow;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Application.Features.Business.PurchaseRequest.Command.CreateGoodsReceipt;
 using Contracting.Application.Features.Business.PurchaseRequest.Query.GetGoodsReceipts;
 using Contracting.Shared.BusinessDtos.EngineerRequestDto;
@@ -130,6 +133,66 @@ namespace Contracting.API.Controllers
 
             return result.Match(
                 requests => Ok(requests),
+                errors => Problem(errors)
+            );
+        }
+
+        // Departments the signed-in user belongs to, with the role they hold in each.
+        // Clients use this to offer a department filter over the unified feed — the feed itself
+        // already spans every department, so no department switch is needed to see own work.
+        [HttpGet("my-departments")]
+        public async Task<IActionResult> GetMyDepartments()
+        {
+            var query = new GetMyDepartmentsQuery();
+            var result = await _mediator.Send(query);
+
+            return result.Match(
+                departments => Ok(departments),
+                errors => Problem(errors)
+            );
+        }
+
+        // =========================================================================
+        // Configurable workflow
+        // =========================================================================
+
+        // Where this request stands in its configured stage workflow, and what the caller may do.
+        // hasWorkflow=false means no workflow is configured for its branch/request type — the
+        // client keeps its existing status-based UI for that request.
+        [HttpGet("{requestId:guid}/workflow")]
+        public async Task<IActionResult> GetWorkflowState(Guid requestId)
+        {
+            var result = await _mediator.Send(new GetRequestWorkflowStateQuery(requestId));
+
+            return result.Match(
+                state => Ok(state),
+                errors => Problem(errors)
+            );
+        }
+
+        // Cost Control / Finance review screen data: requested vs. approved quantity per line,
+        // how much the project already received, and the current exclusion state.
+        [HttpGet("{requestId:guid}/items/review-context")]
+        public async Task<IActionResult> GetItemReviewContext(Guid requestId)
+        {
+            var result = await _mediator.Send(new GetItemReviewContextQuery(requestId));
+
+            return result.Match(
+                summary => Ok(summary),
+                errors => Problem(errors)
+            );
+        }
+
+        // Apply a Cost Control / Finance review: cut approved quantities and exclude undocumented
+        // lines. Only allowed while the request sits at a stage configured with canAdjustItems.
+        [HttpPost("{requestId:guid}/items/review")]
+        [Consumes("application/json")]
+        public async Task<IActionResult> ReviewItems(Guid requestId, [FromBody] ReviewRequestItemsDto dto)
+        {
+            var result = await _mediator.Send(new ReviewRequestItemsCommand(requestId, dto));
+
+            return result.Match(
+                summary => Ok(summary),
                 errors => Problem(errors)
             );
         }

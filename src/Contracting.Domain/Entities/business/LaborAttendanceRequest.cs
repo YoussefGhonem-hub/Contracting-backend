@@ -3,13 +3,34 @@ using Contracting.Domain.Entities.master;
 
 namespace Contracting.Domain.Entities.business
 {
-    public class LaborAttendanceRequest : BaseAuditableEntity
+    public class LaborAttendanceRequest : BaseAuditableEntity, IWorkflowDrivenRequest
     {
         public string? RequestNumber { get; set; }
         public Guid? ProjectId { get; set; }
         public Project? Project { get; set; }
+
+        /// <summary>The department that owns this sheet right now — moves as workflow stages advance.</summary>
         public Guid? DepartmentId { get; set; }
         public Department? Department { get; set; }
+
+        /// <summary>Department it was originally submitted to. Null on pre-workflow rows.</summary>
+        public Guid? OriginDepartmentId { get; set; }
+        public Department? OriginDepartment { get; set; }
+
+        /// <summary>The workflow version this sheet is running. Null = no workflow (legacy behaviour).</summary>
+        public Guid? WorkflowId { get; set; }
+        public RequestWorkflow? Workflow { get; set; }
+
+        /// <summary>The stage it is currently sitting at. Null = no workflow.</summary>
+        public Guid? CurrentStageId { get; set; }
+        public RequestWorkflowStage? CurrentStage { get; set; }
+
+        Guid? IWorkflowDrivenRequest.WorkflowStatusId
+        {
+            get => StatusId;
+            set => StatusId = value;
+        }
+
         public string? SiteName { get; set; }
         public DateTime AttendanceDate { get; set; }
         public Guid? SupervisorId { get; set; }

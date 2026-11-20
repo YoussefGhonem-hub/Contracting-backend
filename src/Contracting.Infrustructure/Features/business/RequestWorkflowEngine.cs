@@ -1,0 +1,484 @@
+using Contracting.Domain.Common;
+using Contracting.Domain.Entities.master;
+using Contracting.Infrustructure.Extensions.Helpers;
+using Contracting.Infrustructure.Inteface.business;
+using Contracting.Infrustructure.Persistence;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
+using Contracting.Shared.Constants;
+using Contracting.Shared.CurrentUser;
+using ErrorOr;
+using Microsoft.EntityFrameworkCore;
+
+namespace Contracting.Infrustructure.Features.business;
+
+/// <inheritdoc cref="IRequestWorkflowEngine"/>
+public class RequestWorkflowEngine : IRequestWorkflowEngine
+{
+    private readonly ApplicationDbContext _db;
+
+    public RequestWorkflowEngine(ApplicationDbContext db) => _db = db;
+
+    // ---------------- ATTACH ----------------
+
+    public async Task<RequestWorkflowStage?> AttachAsync(
+        IWorkflowDrivenRequest request,
+        string requestType,
+        CancellationToken cancellationToken = default)
+    {
+        if (!RequestTypeKeys.IsWorkflowable(requestType)) return null;
+        if (request.DepartmentId is null || request.DepartmentId == Guid.Empty) return null;
+
+        // The workflow is configured per branch, and the branch comes from the department the
+        // request was submitted to.
+        var branchId = await _db.Departmentes
+            .AsNoTracking()
+            .Where(d => d.Id == request.DepartmentId.Value)
+            .Select(d => (Guid?)d.BranchId)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (branchId is null) return null;
+
+        var stages = await LoadActiveStagesAsync(branchId.Value, requestType, cancellationToken);
+        if (stages.Count == 0) return null;
+
+        var first = stages[0];
+
+        // DepartmentId becomes "where the request is now"; OriginDepartmentId remembers where it
+        // was submitted. For a workflow whose first stage is the submitting department these are
+        // the same, which is the normal case.
+        request.OriginDepartmentId = request.DepartmentId;
+        request.WorkflowId = first.RequestWorkflowId;
+        request.CurrentStageId = first.Id;
+        request.DepartmentId = first.DepartmentId;
+        request.WorkflowStatusId = first.StatusId;
+
+        return first;
+    }
+
+    // ---------------- TRANSITION ----------------
+
+    public async Task<ErrorOr<WorkflowTransition>> PrepareTransitionAsync(
+        IWorkflowDrivenRequest request,
+        string actionType,
+        Guid? toStageId,
+        string? comments,
+        CancellationToken cancellationToken = default)
+    {
+        if (request.WorkflowId is null || request.CurrentStageId is null)
+            return Error.Validation("Workflow.NotWorkflowDriven",
+                "This request is not running a workflow.");
+
+        var stages = await LoadStagesAsync(request.WorkflowId.Value, cancellationToken);
+        if (stages.Count == 0)
+            return Error.Failure("Workflow.NoStages",
+                "The workflow attached to this request has no stages.");
+
+        var current = stages.FirstOrDefault(s => s.Id == request.CurrentStageId.Value);
+        if (current is null)
+            return Error.Failure("Workflow.StageNotInWorkflow",
+                "The request's current stage does not belong to its workflow.");
+
+        // Terminal states accept nothing further.
+        var currentStatus = await _db.Statuses.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == (request.WorkflowStatusId ?? Guid.Empty), cancellationToken);
+        if (currentStatus.IsTerminal())
+            return Error.Validation("Workflow.AlreadyTerminal",
+                "This request has been rejected or cancelled and accepts no further action.");
+
+        var authorized = await IsAuthorizedForStageAsync(current, cancellationToken);
+        if (authorized.IsError) return authorized.Errors;
+
+        if (WorkflowActions.Is(actionType, WorkflowActions.Approve))
+            return await BuildApproveAsync(request, stages, current, comments, cancellationToken);
+
+        if (WorkflowActions.Is(actionType, WorkflowActions.Return))
+            return BuildReturn(request, stages, current, toStageId, comments);
+
+        if (WorkflowActions.Is(actionType, WorkflowActions.Reject))
+            return await BuildRejectAsync(request, current, comments, cancellationToken);
+
+        return Error.Validation("Workflow.UnknownAction",
+            $"Unknown workflow action '{actionType}'. Valid values: {string.Join(", ", WorkflowActions.All)}.");
+    }
+
+    private async Task<ErrorOr<WorkflowTransition>> BuildApproveAsync(
+        IWorkflowDrivenRequest request,
+        List<RequestWorkflowStage> stages,
+        RequestWorkflowStage current,
+        string? comments,
+        CancellationToken cancellationToken)
+    {
+        var next = stages.FirstOrDefault(s => s.Sequence > current.Sequence);
+
+        // Final stage (or nothing after it): approving completes the request, and it lands in the
+        // department it was originally addressed to.
+        //
+        // The stages are a review gate — the requirement is an intermediate review "before
+        // requests reach Procurement", so Procurement here means whoever the requester actually
+        // sent it to. Resting it in the last reviewer's department instead would mean a request
+        // raised to Purchasing finishes inside Engineering and Purchasing never sees it.
+        // Falls back to the final stage's department for rows with no recorded origin.
+        if (current.IsFinal || next is null)
+        {
+            var destinationDepartmentId = request.OriginDepartmentId ?? current.DepartmentId;
+
+            var requiresGoodsReceipt = destinationDepartmentId != Guid.Empty
+                && await _db.Departmentes.AsNoTracking()
+                    .AnyAsync(d => d.Id == destinationDepartmentId && d.RequiresGoodsReceipt, cancellationToken);
+
+            return new WorkflowTransition
+            {
+                FromStageId = current.Id,
+                ToStageId = current.Id,
+                FromStatusId = request.WorkflowStatusId,
+                ToStatusId = current.StatusId,
+                FromDepartmentId = request.DepartmentId,
+                ToDepartmentId = destinationDepartmentId,
+                ActivityType = WorkflowActivityTypes.WorkflowCompleted,
+                Comments = comments,
+                IsCompletion = true,
+                TriggersGoodsReceipt = requiresGoodsReceipt
+            };
+        }
+
+        return new WorkflowTransition
+        {
+            FromStageId = current.Id,
+            ToStageId = next.Id,
+            FromStatusId = request.WorkflowStatusId,
+            ToStatusId = next.StatusId,
+            FromDepartmentId = request.DepartmentId,
+            ToDepartmentId = next.DepartmentId,
+            ActivityType = WorkflowActivityTypes.StageApproved,
+            Comments = comments
+        };
+    }
+
+    private static ErrorOr<WorkflowTransition> BuildReturn(
+        IWorkflowDrivenRequest request,
+        List<RequestWorkflowStage> stages,
+        RequestWorkflowStage current,
+        Guid? toStageId,
+        string? comments)
+    {
+        // Sending work back is a judgement someone downstream has to act on, so it must say why.
+        if (string.IsNullOrWhiteSpace(comments))
+            return Error.Validation("Workflow.CommentRequired",
+                "A comment is required when returning a request to an earlier stage.");
+
+        RequestWorkflowStage? target;
+        if (toStageId.HasValue && toStageId.Value != Guid.Empty)
+        {
+            target = stages.FirstOrDefault(s => s.Id == toStageId.Value);
+            if (target is null)
+                return Error.NotFound("Workflow.StageNotFound",
+                    "The stage to return to does not belong to this workflow.");
+
+            if (target.Sequence >= current.Sequence)
+                return Error.Validation("Workflow.NotAnEarlierStage",
+                    "A request can only be returned to a stage earlier than the current one.");
+        }
+        else
+        {
+            // Default: one stage back.
+            target = stages.LastOrDefault(s => s.Sequence < current.Sequence);
+            if (target is null)
+                return Error.Validation("Workflow.AtFirstStage",
+                    "This request is at the first stage and cannot be returned any further.");
+        }
+
+        return new WorkflowTransition
+        {
+            FromStageId = current.Id,
+            ToStageId = target.Id,
+            FromStatusId = request.WorkflowStatusId,
+            ToStatusId = target.StatusId,
+            FromDepartmentId = request.DepartmentId,
+            ToDepartmentId = target.DepartmentId,
+            ActivityType = WorkflowActivityTypes.StageReturned,
+            Comments = comments
+        };
+    }
+
+    private async Task<ErrorOr<WorkflowTransition>> BuildRejectAsync(
+        IWorkflowDrivenRequest request,
+        RequestWorkflowStage current,
+        string? comments,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(comments))
+            return Error.Validation("Workflow.CommentRequired",
+                "A comment is required when rejecting a request.");
+
+        var rejectedId = await _db.Statuses.AsNoTracking()
+            .Where(s => s.Code == MasterStatusCodes.Rejected)
+            .Select(s => (Guid?)s.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (rejectedId is null)
+            return Error.Failure("Workflow.RejectedStatusMissing",
+                "The 'Rejected' status is not configured in this system.");
+
+        return new WorkflowTransition
+        {
+            FromStageId = current.Id,
+            ToStageId = current.Id,
+            FromStatusId = request.WorkflowStatusId,
+            ToStatusId = rejectedId.Value,
+            FromDepartmentId = request.DepartmentId,
+            ToDepartmentId = request.DepartmentId,
+            ActivityType = WorkflowActivityTypes.StageRejected,
+            Comments = comments,
+            IsRejection = true
+        };
+    }
+
+    public void Apply(IWorkflowDrivenRequest request, WorkflowTransition transition)
+    {
+        request.CurrentStageId = transition.ToStageId;
+        request.WorkflowStatusId = transition.ToStatusId;
+        request.DepartmentId = transition.ToDepartmentId;
+    }
+
+    // ---------------- STATE ----------------
+
+    public async Task<RequestWorkflowStateDto> GetStateAsync(
+        IWorkflowDrivenRequest request,
+        IEnumerable<WorkflowStagePass> history,
+        CancellationToken cancellationToken = default)
+    {
+        if (request.WorkflowId is null)
+            return new RequestWorkflowStateDto { HasWorkflow = false };
+
+        var workflow = await _db.RequestWorkflows.AsNoTracking()
+            .FirstOrDefaultAsync(w => w.Id == request.WorkflowId.Value, cancellationToken);
+
+        var stages = await LoadStagesAsync(request.WorkflowId.Value, cancellationToken);
+        if (stages.Count == 0)
+            return new RequestWorkflowStateDto { HasWorkflow = false };
+
+        var departmentIds = stages.Select(s => s.DepartmentId).ToList();
+        if (request.OriginDepartmentId.HasValue) departmentIds.Add(request.OriginDepartmentId.Value);
+
+        var departments = await _db.Departmentes.AsNoTracking()
+            .Where(d => departmentIds.Contains(d.Id))
+            .Select(d => new { d.Id, d.nameEn, d.nameAr })
+            .ToListAsync(cancellationToken);
+
+        var current = stages.FirstOrDefault(s => s.Id == request.CurrentStageId);
+        var currentStatus = await _db.Statuses.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == (request.WorkflowStatusId ?? Guid.Empty), cancellationToken);
+
+        var isRejected = currentStatus.Is(StatusKinds.Rejected) || currentStatus.Is(StatusKinds.Cancelled);
+        var passes = history.OrderBy(h => h.At).ToList();
+
+        // A stage counts as complete once the request has moved past it and has not since been
+        // returned behind it. Ordering by sequence against the current position gives that
+        // directly, and the activity log supplies who did it.
+        var isComplete = current is not null
+            && current.IsFinal
+            && passes.Any(p => p.ActionType == WorkflowActivityTypes.WorkflowCompleted);
+
+        var stageStates = new List<RequestWorkflowStageStateDto>();
+        foreach (var stage in stages)
+        {
+            var dept = departments.FirstOrDefault(d => d.Id == stage.DepartmentId);
+            var lastPassFrom = passes.LastOrDefault(p => p.FromStageId == stage.Id);
+
+            string state;
+            if (isRejected && current is not null && stage.Id == current.Id)
+                state = RequestWorkflowStageStates.Rejected;
+            else if (current is not null && stage.Sequence < current.Sequence)
+                state = RequestWorkflowStageStates.Approved;
+            else if (current is not null && stage.Id == current.Id)
+                state = isComplete ? RequestWorkflowStageStates.Approved : RequestWorkflowStageStates.Current;
+            else if (lastPassFrom is not null)
+                // Past this stage once, then returned behind it — the earlier approval no longer stands.
+                state = RequestWorkflowStageStates.Returned;
+            else
+                state = RequestWorkflowStageStates.Pending;
+
+            stageStates.Add(new RequestWorkflowStageStateDto
+            {
+                StageId = stage.Id,
+                Sequence = stage.Sequence,
+                NameEn = stage.NameEn,
+                NameAr = stage.NameAr,
+                DepartmentId = stage.DepartmentId,
+                DepartmentNameEn = dept?.nameEn,
+                DepartmentNameAr = dept?.nameAr,
+                StatusId = stage.StatusId,
+                CanAdjustItems = stage.CanAdjustItems,
+                IsFinal = stage.IsFinal,
+                State = state,
+                ActionedById = lastPassFrom?.EngineerId,
+                ActionedByName = lastPassFrom?.EngineerName,
+                ActionedAt = lastPassFrom?.At,
+                Comments = lastPassFrom?.Comments
+            });
+        }
+
+        var finalStage = stages.LastOrDefault(s => s.IsFinal) ?? stages[^1];
+        var destinationId = request.OriginDepartmentId ?? finalStage.DepartmentId;
+        var destination = departments.FirstOrDefault(d => d.Id == destinationId);
+
+        var state2 = new RequestWorkflowStateDto
+        {
+            HasWorkflow = true,
+            WorkflowId = request.WorkflowId,
+            Version = workflow?.Version ?? 1,
+            WorkflowNameEn = workflow?.NameEn,
+            WorkflowNameAr = workflow?.NameAr,
+            CurrentStageId = current?.Id,
+            CurrentSequence = current?.Sequence ?? 0,
+            TotalStages = stages.Count,
+            DestinationDepartmentId = destinationId,
+            DestinationDepartmentNameEn = destination?.nameEn,
+            DestinationDepartmentNameAr = destination?.nameAr,
+            IsComplete = isComplete,
+            IsRejected = isRejected,
+            Stages = stageStates
+        };
+
+        if (current is null || isRejected || isComplete)
+        {
+            state2.BlockedReason = isRejected
+                ? "This request has been rejected."
+                : isComplete ? "This request has completed its workflow." : null;
+            return state2;
+        }
+
+        var authorized = await IsAuthorizedForStageAsync(current, cancellationToken);
+        if (authorized.IsError)
+        {
+            state2.BlockedReason = authorized.FirstError.Description;
+            return state2;
+        }
+
+        state2.CanApprove = true;
+        state2.CanReject = true;
+        state2.CanReturn = stages.Any(s => s.Sequence < current.Sequence);
+        state2.CanAdjustItems = current.CanAdjustItems;
+        return state2;
+    }
+
+    // ---------------- ITEM ADJUSTMENT ----------------
+
+    public async Task<ErrorOr<RequestWorkflowStage>> EnsureCanAdjustItemsAsync(
+        IWorkflowDrivenRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (request.WorkflowId is null || request.CurrentStageId is null)
+            return Error.Validation("Workflow.NotWorkflowDriven",
+                "This request is not running a workflow, so there is no review stage to adjust items in.");
+
+        var stage = await _db.RequestWorkflowStages.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == request.CurrentStageId.Value, cancellationToken);
+
+        if (stage is null)
+            return Error.Failure("Workflow.StageNotFound", "The request's current stage no longer exists.");
+
+        if (!stage.CanAdjustItems)
+            return Error.Validation("Workflow.StageCannotAdjustItems",
+                "The stage this request is currently at does not allow adjusting line items.");
+
+        var authorized = await IsAuthorizedForStageAsync(stage, cancellationToken);
+        if (authorized.IsError) return authorized.Errors;
+
+        return stage;
+    }
+
+    // ---------------- AUTHORIZATION ----------------
+
+    /// <summary>
+    /// Who may act on a stage, using the same rules the rest of the system already applies to a
+    /// request's department: the department's team lead, or — when the department has no team
+    /// lead — any of its engineers. Admins may always act.
+    /// </summary>
+    private async Task<ErrorOr<Success>> IsAuthorizedForStageAsync(
+        RequestWorkflowStage stage,
+        CancellationToken cancellationToken)
+    {
+        var roles = CurrentUser.Roles;
+        if (roles.Any(r => r.Equals(RoleNames.SuperAdmin, StringComparison.OrdinalIgnoreCase)
+                        || r.Equals(RoleNames.Admin, StringComparison.OrdinalIgnoreCase)))
+            return Result.Success;
+
+        if (!Guid.TryParse(CurrentUser.UserId, out var userId))
+            return Error.Unauthorized("Workflow.Unauthorized", "You are not signed in.");
+
+        var engineerId = await _db.Engineers.AsNoTracking()
+            .Where(e => e.ApplicationUserId == userId && !e.IsDeleted)
+            .Select(e => e.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (engineerId == Guid.Empty)
+            return Error.Unauthorized("Workflow.Unauthorized",
+                "Your account is not linked to an engineer record.");
+
+        var isTeamLead = await _db.EngineerDepartments.AsNoTracking()
+            .AnyAsync(ed => ed.EngineerId == engineerId
+                         && ed.DepartmentId == stage.DepartmentId
+                         && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
+                      cancellationToken);
+
+        if (isTeamLead) return Result.Success;
+
+        var isMember = await _db.EngineerDepartments.AsNoTracking()
+                .AnyAsync(ed => ed.EngineerId == engineerId && ed.DepartmentId == stage.DepartmentId, cancellationToken)
+            || await _db.Engineers.AsNoTracking()
+                .AnyAsync(e => e.Id == engineerId && e.DepartmentId == stage.DepartmentId, cancellationToken);
+
+        if (!isMember)
+            return Error.Unauthorized("Workflow.Unauthorized",
+                "This request is waiting on another department.");
+
+        // Member of the stage's department. If the department has a team lead, approving is
+        // theirs; otherwise any member may act, which is how the rest of the system already
+        // handles a department with no lead.
+        var departmentHasTeamLead = await DepartmentHasTeamLeadAsync(stage.DepartmentId, cancellationToken);
+        if (departmentHasTeamLead)
+            return Error.Unauthorized("Workflow.TeamLeadOnly",
+                "Only the team lead of this department can action this stage.");
+
+        return Result.Success;
+    }
+
+    private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId, CancellationToken cancellationToken)
+    {
+        var viaDeptRole = await _db.EngineerDepartments.AsNoTracking()
+            .AnyAsync(ed => ed.DepartmentId == departmentId
+                         && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
+                      cancellationToken);
+        if (viaDeptRole) return true;
+
+        return await (from eng in _db.Engineers
+                      join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                      join role in _db.Roles on userRole.RoleId equals role.Id
+                      where eng.DepartmentId == departmentId && role.Name == RoleNames.Teamleadengineer
+                      select eng.Id).AnyAsync(cancellationToken);
+    }
+
+    // ---------------- STAGE LOADING ----------------
+
+    private async Task<List<RequestWorkflowStage>> LoadActiveStagesAsync(
+        Guid branchId, string requestType, CancellationToken cancellationToken)
+    {
+        var workflowId = await _db.RequestWorkflows.AsNoTracking()
+            .Where(w => w.BranchId == branchId
+                     && w.RequestType == requestType
+                     && w.IsActive)
+            .Select(w => (Guid?)w.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return workflowId is null
+            ? new List<RequestWorkflowStage>()
+            : await LoadStagesAsync(workflowId.Value, cancellationToken);
+    }
+
+    private Task<List<RequestWorkflowStage>> LoadStagesAsync(Guid workflowId, CancellationToken cancellationToken)
+        => _db.RequestWorkflowStages.AsNoTracking()
+            .Where(s => s.RequestWorkflowId == workflowId)
+            .OrderBy(s => s.Sequence)
+            .ToListAsync(cancellationToken);
+}

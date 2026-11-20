@@ -29,6 +29,16 @@ namespace Contracting.Application.Features.Master.Engineer.Command.UpdateEnginee
 
         public async Task<ErrorOr<GetEngineerDto>> Handle(UpdateEngineerCommand request, CancellationToken cancellationToken)
         {
+            // A user holds the same role in every department they belong to, so that their
+            // request feed can span all of them without a department switch.
+            var uniformRole = await EngineerDepartmentRoleRules.ValidateAsync(
+                request.Engineer.DepartmentRoles,
+                request.Engineer.Roles,
+                _roleManager,
+                cancellationToken);
+            if (uniformRole.IsError)
+                return uniformRole.Errors;
+
             // Only when changing department and engineer has Teamlead role, ensure department has no existing manager
             if (request.Engineer.ChangeDepartmentId.HasValue && request.Engineer.ChangeDepartmentId != Guid.Empty)
             {

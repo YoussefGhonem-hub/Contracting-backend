@@ -31,6 +31,16 @@ namespace Contracting.Application.Features.Master.Engineer.Command.CreateEnginee
 
         public async Task<ErrorOr<GetEngineerDto>> Handle(CreateEngineerCommand request, CancellationToken cancellationToken)
         {
+            // A user holds the same role in every department they belong to, so that their
+            // request feed can span all of them without a department switch.
+            var uniformRole = await EngineerDepartmentRoleRules.ValidateAsync(
+                request.Engineer.DepartmentRoles,
+                request.Engineer.Roles,
+                _roleManager,
+                cancellationToken);
+            if (uniformRole.IsError)
+                return uniformRole.Errors;
+
             // Get the Teamlead-engineer role ID by looking up the role name
             var teamleadRole = await _roleManager.Roles.FirstOrDefaultAsync(r => r.Name == RoleNames.Teamleadengineer);
 

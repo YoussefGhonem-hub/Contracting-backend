@@ -29,11 +29,30 @@ namespace Contracting.Shared.Constants
         };
 
         /// <summary>
+        /// Roles that can be held inside a department. An engineer carries exactly one of
+        /// these, and the same one in every department they belong to: either Team Leader
+        /// (<see cref="Teamleadengineer"/>) or employee (<see cref="Siteengineer"/> /
+        /// <see cref="Officeengineer"/>).
+        /// </summary>
+        public static readonly string[] DepartmentRoles = new[]
+        {
+            Teamleadengineer,
+            Siteengineer,
+            Officeengineer
+        };
+
+        /// <summary>
         /// Checks if a role name is valid
         /// </summary>
         public static bool IsValid(string roleName)
         {
             return All.Contains(roleName, StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Is this one of the per-department engineer roles?</summary>
+        public static bool IsDepartmentRole(string? roleName)
+        {
+            return roleName is not null && DepartmentRoles.Contains(roleName, StringComparer.OrdinalIgnoreCase);
         }
     }
 }
