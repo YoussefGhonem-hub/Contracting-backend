@@ -97,6 +97,9 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         if (WorkflowActions.Is(actionType, WorkflowActions.Reject))
             return await BuildRejectAsync(request, current, comments, cancellationToken);
 
+        if (WorkflowActions.Is(actionType, WorkflowActions.MissingInfo))
+            return await BuildMissingInfoAsync(request, current, currentStatus, comments, cancellationToken);
+
         return Error.Validation("Workflow.UnknownAction",
             $"Unknown workflow action '{actionType}'. Valid values: {string.Join(", ", WorkflowActions.All)}.");
     }
@@ -129,7 +132,12 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             return new WorkflowTransition
             {
                 FromStageId = current.Id,
-                ToStageId = current.Id,
+                // The workflow is over, so the request is no longer sitting *at* a stage. Leaving
+                // the last stage set made the request look workflow-driven for ever, which meant
+                // the department it was handed to could never do its normal work on it — no
+                // status change, no timeline. The review gate is passed; from here it is an
+                // ordinary request again. FromStageId above keeps the audit trail intact.
+                ToStageId = null,
                 FromStatusId = request.WorkflowStatusId,
                 ToStatusId = current.StatusId,
                 FromDepartmentId = request.DepartmentId,
@@ -233,6 +241,90 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         };
     }
 
+    /// <summary>
+    /// Sends the request back to whoever raised it for missing information, without losing its
+    /// place: the stage and the owning department stay exactly as they are, only the status
+    /// changes. <see cref="ResumeAfterInfoProvidedAsync"/> puts the status back once the requester
+    /// has updated it.
+    /// </summary>
+    private async Task<ErrorOr<WorkflowTransition>> BuildMissingInfoAsync(
+        IWorkflowDrivenRequest request,
+        RequestWorkflowStage current,
+        Status? currentStatus,
+        string? comments,
+        CancellationToken cancellationToken)
+    {
+        // The requester has to be told what is actually missing, or the request just bounces back.
+        if (string.IsNullOrWhiteSpace(comments))
+            return Error.Validation("Workflow.CommentRequired",
+                "Say what information is missing — the requester needs to know what to add.");
+
+        if (currentStatus.Is(StatusKinds.PendingInfo))
+            return Error.Validation("Workflow.AlreadyAwaitingInfo",
+                "This request is already waiting on the requester for more information.");
+
+        var pendingInfoStatusId = await ResolvePendingInfoStatusIdAsync(cancellationToken);
+        if (pendingInfoStatusId is null)
+            return Error.Failure("Workflow.MissingInfoStatusMissing",
+                "The 'Missing Information' status is not configured in this system.");
+
+        return new WorkflowTransition
+        {
+            // Stage and department unchanged — this is a pause, not a move. That is what lets the
+            // request pick up at the same stage instead of starting the workflow over.
+            FromStageId = current.Id,
+            ToStageId = current.Id,
+            FromStatusId = request.WorkflowStatusId,
+            ToStatusId = pendingInfoStatusId.Value,
+            FromDepartmentId = request.DepartmentId,
+            ToDepartmentId = request.DepartmentId,
+            ActivityType = WorkflowActivityTypes.InfoRequested,
+            Comments = comments,
+            IsInfoRequest = true
+        };
+    }
+
+    /// <summary>
+    /// Puts a request that was waiting on the requester back into its stage's status, so the
+    /// reviewer who asked for the information sees it as actionable again. Returns the status it
+    /// moved to, or null when the request was not waiting on anything. Does not save.
+    /// </summary>
+    public async Task<Guid?> ResumeAfterInfoProvidedAsync(
+        IWorkflowDrivenRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (request.WorkflowId is null || request.CurrentStageId is null) return null;
+
+        var currentStatus = await _db.Statuses.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == (request.WorkflowStatusId ?? Guid.Empty), cancellationToken);
+
+        if (!currentStatus.Is(StatusKinds.PendingInfo)) return null;
+
+        var stage = await _db.RequestWorkflowStages.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.Id == request.CurrentStageId.Value, cancellationToken);
+        if (stage is null) return null;
+
+        request.WorkflowStatusId = stage.StatusId;
+        return stage.StatusId;
+    }
+
+    private async Task<Guid?> ResolvePendingInfoStatusIdAsync(CancellationToken cancellationToken)
+    {
+        // Prefer the semantic kind; fall back to the known code for a database whose kinds were
+        // never filled in.
+        var byKind = await _db.Statuses.AsNoTracking()
+            .Where(s => s.Kind == StatusKinds.PendingInfo)
+            .Select(s => (Guid?)s.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (byKind is not null) return byKind;
+
+        return await _db.Statuses.AsNoTracking()
+            .Where(s => s.Code == MasterStatusCodes.MissingInformation)
+            .Select(s => (Guid?)s.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
     public void Apply(IWorkflowDrivenRequest request, WorkflowTransition transition)
     {
         request.CurrentStageId = transition.ToStageId;
@@ -272,11 +364,11 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         var isRejected = currentStatus.Is(StatusKinds.Rejected) || currentStatus.Is(StatusKinds.Cancelled);
         var passes = history.OrderBy(h => h.At).ToList();
 
-        // A stage counts as complete once the request has moved past it and has not since been
-        // returned behind it. Ordering by sequence against the current position gives that
-        // directly, and the activity log supplies who did it.
-        var isComplete = current is not null
-            && current.IsFinal
+        // Completion clears CurrentStageId — the request has left the workflow. A workflow id with
+        // no current stage is therefore the signal that it finished, and the activity log
+        // corroborates it. (A rejected request keeps its stage so the stepper can show where it
+        // was turned down.)
+        var isComplete = current is null
             && passes.Any(p => p.ActionType == WorkflowActivityTypes.WorkflowCompleted);
 
         var stageStates = new List<RequestWorkflowStageStateDto>();
@@ -286,12 +378,15 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             var lastPassFrom = passes.LastOrDefault(p => p.FromStageId == stage.Id);
 
             string state;
-            if (isRejected && current is not null && stage.Id == current.Id)
+            if (isComplete)
+                // Every stage was passed to get here.
+                state = RequestWorkflowStageStates.Approved;
+            else if (isRejected && current is not null && stage.Id == current.Id)
                 state = RequestWorkflowStageStates.Rejected;
             else if (current is not null && stage.Sequence < current.Sequence)
                 state = RequestWorkflowStageStates.Approved;
             else if (current is not null && stage.Id == current.Id)
-                state = isComplete ? RequestWorkflowStageStates.Approved : RequestWorkflowStageStates.Current;
+                state = RequestWorkflowStageStates.Current;
             else if (lastPassFrom is not null)
                 // Past this stage once, then returned behind it — the earlier approval no longer stands.
                 state = RequestWorkflowStageStates.Returned;
@@ -330,21 +425,25 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             WorkflowNameEn = workflow?.NameEn,
             WorkflowNameAr = workflow?.NameAr,
             CurrentStageId = current?.Id,
-            CurrentSequence = current?.Sequence ?? 0,
+            // A finished workflow has no current stage; reporting the last sequence keeps the
+            // "3 of 3" header reading sensibly instead of dropping to "0 of 3".
+            CurrentSequence = current?.Sequence ?? (isComplete ? stages.Count : 0),
             TotalStages = stages.Count,
             DestinationDepartmentId = destinationId,
             DestinationDepartmentNameEn = destination?.nameEn,
             DestinationDepartmentNameAr = destination?.nameAr,
             IsComplete = isComplete,
             IsRejected = isRejected,
+            IsAwaitingInfo = currentStatus.Is(StatusKinds.PendingInfo),
             Stages = stageStates
         };
 
         if (current is null || isRejected || isComplete)
         {
-            state2.BlockedReason = isRejected
-                ? "This request has been rejected."
-                : isComplete ? "This request has completed its workflow." : null;
+            // Completed is not "blocked": the review is finished and the owning department now
+            // handles the request normally, so the client should fall back to its ordinary
+            // status/assignment UI rather than show a workflow obstruction.
+            state2.BlockedReason = isRejected ? "This request has been rejected." : null;
             return state2;
         }
 
@@ -359,6 +458,10 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         state2.CanReject = true;
         state2.CanReturn = stages.Any(s => s.Sequence < current.Sequence);
         state2.CanAdjustItems = current.CanAdjustItems;
+
+        // Available at every stage, including the first, which has no earlier stage to return to.
+        // Not offered twice while the request is already out with the requester.
+        state2.CanRequestInfo = !state2.IsAwaitingInfo;
         return state2;
     }
 

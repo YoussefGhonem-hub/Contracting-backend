@@ -35,8 +35,29 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         // What the signed-in user may do right now, given the current stage's department and
         // the same team-lead / assignee rules the rest of the system uses.
         public bool CanApprove { get; set; }
+
+        /// <summary>
+        /// Send the request to an earlier **stage**. False at the first stage — there is no
+        /// earlier stage to send it to. Use <see cref="CanRequestInfo"/> to go back to the
+        /// requester instead.
+        /// </summary>
         public bool CanReturn { get; set; }
+
         public bool CanReject { get; set; }
+
+        /// <summary>
+        /// Ask the requester for missing information. The request keeps its place in the workflow
+        /// and resumes at this same stage once they update it. This is the way out of a
+        /// first-stage review when something is missing, since there is nothing to return to and
+        /// rejecting is terminal.
+        /// </summary>
+        public bool CanRequestInfo { get; set; }
+
+        /// <summary>
+        /// True while the request is sitting with the requester awaiting the information a
+        /// reviewer asked for. Nothing can be asked again until they respond.
+        /// </summary>
+        public bool IsAwaitingInfo { get; set; }
         /// <summary>The current stage allows line-item adjustment and the caller is authorized for it.</summary>
         public bool CanAdjustItems { get; set; }
         /// <summary>Why the caller cannot act, when they cannot. Null when they can.</summary>

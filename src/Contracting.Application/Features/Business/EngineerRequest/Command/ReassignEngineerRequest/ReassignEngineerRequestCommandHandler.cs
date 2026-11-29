@@ -17,14 +17,15 @@ namespace Contracting.Application.Features.Business.EngineerRequest.Command.Reas
 
         public async Task<ErrorOr<GenericResponse>> Handle(ReassignEngineerRequestCommand request, CancellationToken cancellationToken)
         {
-            var result = await _service.ReassignEngineerRequestAsync(
-                request.RequestId,
-                Guid.Parse(CurrentUser.UserId),
-                request.Dto);
+            if (!Guid.TryParse(CurrentUser.UserId, out var userId))
+                return Error.Unauthorized("Auth.Unauthorized", "You are not signed in.");
 
-            return result.Success
-                ? result
-                : Error.Failure(result.Message ?? "You are not authorized or the request cannot be reassigned.");
+            // The service now returns typed errors, so they pass straight through and the caller
+            // sees 400 / 403 / 404 with the real reason. This used to wrap every refusal in
+            // Error.Failure(message) — which puts the message in the error *code* slot and maps
+            // to HTTP 500, so an ordinary "you are not the team lead" surfaced as a server error
+            // with its explanation thrown away.
+            return await _service.ReassignEngineerRequestAsync(request.RequestId, userId, request.Dto);
         }
     }
 }

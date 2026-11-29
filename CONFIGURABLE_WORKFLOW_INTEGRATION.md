@@ -149,6 +149,300 @@ still under review. Optional — ignoring it changes nothing.
 
 ---
 
+## 1.6 Fixes from the second test round (2026-11-29)
+
+### Fix C — a one-stage workflow was rejected
+
+`PUT /api/RequestWorkflow` with a single stage returned
+`Workflow.TooFewStages: "A workflow needs at least 2 stages."`
+
+That minimum was correct **before** Fix B, when the last stage *was* where the request came to
+rest — two stages were the fewest that could express "review, then destination". Fix B made the
+destination implicit, so the destination is no longer a stage and **one stage is now the canonical
+configuration**:
+
+```
+Stage 1: Cost Review — Cost control, canAdjustItems, isFinal
+         ↓ approve
+         request lands in Purchasing (the department it was addressed to)
+```
+
+`MinStages` is now **1**; zero stages is still rejected. The frontend constant
+`WORKFLOW_MIN_STAGES` in `features/lookups/models/request-workflow.model.ts` was **2** as well and
+has been changed to 1 — the backend fix alone would not have been enough, the config screen
+blocked it client-side.
+
+### Fix D — assigning a request returned HTTP 500
+
+`POST /api/EngineerRequest/{id}/reassign` returned:
+
+```json
+{ "status": 500, "title": "A failure has occurred.", "Errors": ["A failure has occurred."] }
+```
+
+Two separate faults:
+
+**1. Every refusal came back as 500 with its reason thrown away.** The handler did
+`Error.Failure(result.Message)` — and `Error.Failure`'s *first* parameter is the error **code**,
+not the description, so the message went into the code slot and the description stayed the
+library default. `ErrorType.Failure` then maps to 500. An ordinary "you are not the team lead"
+surfaced as a server error with no explanation.
+
+The service now returns typed errors that pass straight through:
+
+| Situation | Before | Now |
+|---|---|---|
+| Not the team lead / request is in another department | 500 | **403** + the real reason |
+| No assignee chosen, already assigned to that person, assignee not in the department | 500 | **400** + the real reason |
+| Request or engineer not found | 500 | **404** |
+
+Verified against the tester's own call — it now returns:
+
+```
+HTTP 403
+"This request is assigned to another engineer, and the department has no team lead
+ who could reassign it."
+```
+
+**2. The endpoint refused any request that was not already assigned.** It required an existing
+assignee to "re-assign" from. But a stage advance deliberately **clears the assignee**, so a
+request arriving in a department is unassigned — 11 of the 12 workflow requests on UAT were in
+exactly that state. The receiving team lead therefore had no way to hand the work to anyone, which
+blocked the whole workflow.
+
+The endpoint now covers both the **first** assignment and a later reassignment:
+
+| Department state | Who may assign |
+|---|---|
+| Has a team lead | the team lead only |
+| No team lead, request unassigned | any member of that department |
+| No team lead, request assigned | the current assignee only |
+
+**New validation:** the assignee must belong to the department that currently holds the request.
+Previously a request could be assigned to an engineer outside it, after which nobody in the owning
+department could act on it. Returns `Engineer.NotInDepartment` (400) with both names in the
+message.
+
+### What the clients should do
+
+- Show the **Assign** action on a workflow request that has arrived unassigned, not only on an
+  already-assigned one. `GET /{id}/workflow` tells you the current stage; the request's
+  `assignedTo` being null is the cue.
+- Surface the API's `title` / `errors` text on a failed assign — the messages are now written to
+  be shown as-is.
+- Restrict the assignee picker to members of the request's **current** department
+  (`GET /api/Engineer/dropdown/{departmentId}` with `department.id` from the request).
+
+**No migration.** All three fixes are logic only.
+
+---
+
+## 1.7 Fix E — a finished workflow blocked the department it was handed to
+
+Purchasing received a request, assigned it, then tried to set its status and delivery dates and got:
+
+```
+400 "This request follows a configured workflow. Send actionType 'approve', 'return'
+     or 'reject' instead of a status."
+```
+
+**Cause.** Completing the final stage left `CurrentStageId` pointing at that stage, so the request
+looked workflow-driven for ever. The guard that (correctly) blocks raw status changes *during*
+review therefore kept blocking them *after* review — and since the review hands the request to a
+department precisely so that department can work on it, that department could do nothing. **9 of
+the 13 workflow requests on UAT were stuck in that state.**
+
+**Fix.** Completion now clears `CurrentStageId`. The request has left the workflow, so it is not
+*at* a stage any more, and it returns to ordinary handling: status changes, assignment, timeline,
+goods receipt. `WorkflowId` and the activity log are untouched, so the history and the stepper
+survive. A **rejected** request keeps its stage, so the stepper can still show where it was turned
+down, and rejection remains terminal through its own guard.
+
+Verified over HTTP with the tester's exact call — now `200`, and the request came back with
+status `Completed`, the assignee, `timeDuration: 5` and both dates applied. A request still
+mid-workflow is still refused with the same message as before.
+
+### What `GET /{id}/workflow` returns once complete
+
+```json
+{
+  "hasWorkflow": true,
+  "isComplete": true,
+  "currentStageId": null,
+  "currentSequence": 2, "totalStages": 2,
+  "destinationDepartmentNameEn": "Purchasing",
+  "canApprove": false, "canReturn": false, "canReject": false, "canAdjustItems": false,
+  "blockedReason": null,
+  "stages": [ { "sequence": 1, "state": "Approved" }, { "sequence": 2, "state": "Approved" } ]
+}
+```
+
+**Client note.** `blockedReason` is deliberately `null` on a completed request — it is not
+blocked, it is done. When `isComplete` is true, show the stepper as history and fall back to the
+**normal** status / assignment / timeline UI. Keying off `currentStageId === null` works equally
+well.
+
+### Existing data corrected
+
+The 9 requests already stuck were updated on UAT to clear `CurrentStageId` — exactly what the
+fixed code now does at the moment of completion. Only requests carrying a `WorkflowCompleted`
+activity were touched; the 4 genuinely mid-workflow were left alone. A per-row undo script was
+written to `undo-clear-stage.sql` in the scratch directory before the update ran.
+
+**No migration.** Logic only.
+
+---
+
+## 1.8 Fix F — the quantity review was invisible outside the review screen
+
+Stage 1 (Cost Control) cut a quantity and struck a line off. Stage 2 then opened the request and
+`GET /api/EngineerRequest/{id}` returned the **original** quantities, with no sign a review had
+happened.
+
+**Cause.** The review state lives on the line items (`ApprovedQuantity`, `IsExcluded`,
+`ExclusionReason`), but only the `items/review-context` endpoint exposed it. Every other read —
+the request detail, the task feeds, the print view — returned `value` / `Quantity` alone. So the
+later stages, and **Procurement, who actually buys**, saw what was asked for and not what was
+approved.
+
+**Fix.** The review state is now on the item DTOs everywhere a request's items are returned:
+
+```json
+{
+  "fieldName": "Quantity", "rowIndex": 0,
+  "value": "1200",                 // what was submitted — never rewritten
+  "approvedQuantity": 120,         // what the review approved; null = not reviewed
+  "effectiveQuantity": 120,        // what downstream work should use
+  "isExcluded": false,
+  "exclusionReason": null,
+  "adjustedAt": "2026-11-29T21:17:00+02:00"
+}
+```
+
+Added to both `specialFieldItems` (catalogue lines) and `specialFieldListItems` (free-text rows),
+and populated on all three paths: `GET /{id}`, the unified feeds, and `items/review-context`.
+
+### `effectiveQuantity` is the number to use
+
+| Line state | `value` / `quantity` | `approvedQuantity` | `effectiveQuantity` |
+|---|---|---|---|
+| Not reviewed | 78 | `null` | **78** |
+| Approved lower | 1200 | 120 | **120** |
+| Excluded | 500 | `null` | **0** |
+
+An excluded line reports **0**, so a client that reads only `effectiveQuantity` cannot order
+something a review struck off. `value` still carries the original, and `isExcluded` +
+`exclusionReason` explain why — the line must be shown struck through, not hidden.
+
+Verified on the tester's own request across `GET /{id}`, the feed and `review-context` — all
+three now agree: `1200→120`, `500→excluded/0`, `78` untouched.
+
+**No migration.** The columns already existed; only the DTOs were missing them.
+
+### What the clients should change
+
+- Show **`effectiveQuantity`** wherever a quantity drives work (Procurement lists, print-outs,
+  goods receipt), and show `value` alongside it as "requested" when the two differ.
+- Render an `isExcluded` line struck through with its `exclusionReason`.
+- A later stage that cannot adjust items (`canAdjustItems: false`) should still display the
+  approved figures read-only — that is the whole point of the earlier review.
+
+---
+
+## 1.9 `canReturn` explained, and the new `missing_info` action
+
+### Why `canReturn` is false at the first stage
+
+`canReturn` is **not** a configuration flag — there is nothing to set in the workflow editor. It is
+computed per request, and it answers one question: *is there an earlier stage to send this back
+to?*
+
+```csharp
+CanReturn = stages.Any(s => s.Sequence < current.Sequence);
+```
+
+At stage 1 there is no earlier stage, so it is `false`. From stage 2 onward it is `true`.
+
+| Stage | `canApprove` | `canReturn` | `canReject` | `canRequestInfo` |
+|---|---|---|---|---|
+| 1 — Cost Review | ✅ | ❌ nothing earlier | ✅ | ✅ |
+| 2 — Engineering Review | ✅ | ✅ back to stage 1 | ✅ | ✅ |
+
+Render the buttons straight from these booleans; do not re-derive them.
+
+### `actionType: "missing_info"` — ask the requester, keep your place
+
+Before this, a first-stage reviewer had only two ways out: approve something they knew was wrong,
+or reject — which is terminal. Far too blunt for "you put the wrong unit of measure".
+
+```http
+POST /api/EngineerRequest/{id}/action
+actionType=missing_info
+comments=Unit of measure for row 1 is wrong, and no supplier quote attached.
+```
+
+`comments` is **required** — the requester has to know what to add. Accepted spellings:
+`missing_info`, `missinginfo`, `needs_update`.
+
+What happens:
+
+| | |
+|---|---|
+| Status | → **Missing Information** (`kind: PendingInfo`) |
+| Stage | **unchanged** — this is a pause, not a move |
+| Department | **unchanged** — the reviewing department keeps it in its queue |
+| Notification | goes to the requester, carrying the reviewer's comment as the body |
+| Activity | `InfoRequested`, with the comment and who asked |
+
+### Coming back
+
+The requester edits the request as they always have (`PUT /api/EngineerRequest`). A note is
+mandatory on that update — a pre-existing rule, unchanged. On success the request **resumes at the
+same stage**, not at the beginning:
+
+| | |
+|---|---|
+| Status | → back to that stage's status |
+| Stage | the stage that asked — the reviewer who raised the question sees it again |
+| Activity | `InfoProvided` |
+| Notification | goes to the stage's department |
+
+### New fields on `GET /{id}/workflow`
+
+```json
+{
+  "canRequestInfo": true,
+  "isAwaitingInfo": false
+}
+```
+
+- **`canRequestInfo`** — show the "Request information" action. Available at **every** stage,
+  including the first. Goes `false` while the request is already out with the requester.
+- **`isAwaitingInfo`** — the request is sitting with the requester. Use it to show "waiting for
+  the requester" rather than offering the action again. Asking twice returns
+  `Workflow.AlreadyAwaitingInfo` (400).
+
+### Two related fixes in the same change
+
+- **An edit can no longer move a workflow-driven request between departments.** `PUT /EngineerRequest`
+  was applying `departmentId` from the body, so a requester answering a question would drag the
+  request out of the department reviewing it — gone from that queue while still pointing at that
+  stage. While `currentStageId` is set, `departmentId` in the body is now ignored. The addressed
+  department is `originDepartmentId` and never changes.
+- **`POST /{id}/action` returns what actually happened.** It always replied
+  `"Request approved successfully"`, so sending a request back for information reported itself as
+  an approval. It now returns the real outcome — e.g.
+  `"Sent back to the requester for the missing information."`
+
+Verified end to end over HTTP — 31 checks: the flags at stage 1, refusal without a comment, the
+status/stage/department after asking, no double-asking, the comment on the activity log, the
+mandatory note, resuming at the right stage, and the workflow still running through to Purchasing.
+
+**No migration.** Logic only. **No frontend changes made** — the panel needs a button wired to
+`canRequestInfo`, which is the frontend team's work.
+
+---
+
 ## 2. Breaking change — read this first
 
 **For a request running a workflow, the action endpoint no longer accepts a target `statusId`.**

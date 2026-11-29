@@ -20,7 +20,13 @@ namespace Contracting.Infrustructure.Features
         /// mis-click cannot create a 200-stage workflow nobody can get a request through.
         /// </summary>
         public const int MaxStages = 20;
-        private const int MinStages = 2;
+
+        /// <summary>
+        /// One stage is a valid workflow. Completing the last stage hands the request to the
+        /// department it was addressed to, so the destination is not itself a stage — "Cost
+        /// Control reviews it, then it reaches Purchasing" is exactly one configured stage.
+        /// </summary>
+        private const int MinStages = 1;
 
         private readonly ApplicationDbContext _db;
 
@@ -304,7 +310,9 @@ namespace Contracting.Infrustructure.Features
         {
             if (stages is null || stages.Count < MinStages)
                 return Error.Validation("Workflow.TooFewStages",
-                    $"A workflow needs at least {MinStages} stages.");
+                    MinStages == 1
+                        ? "A workflow needs at least one stage."
+                        : $"A workflow needs at least {MinStages} stages.");
 
             if (stages.Count > MaxStages)
                 return Error.Validation("Workflow.TooManyStages",

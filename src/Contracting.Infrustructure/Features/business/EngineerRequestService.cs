@@ -551,7 +551,14 @@ public class EngineerRequestService : IEngineerRequestService
         {
             request.ProjectId = dto.ProjectId;
         }
-        request.DepartmentId = dto.DepartmentId == Guid.Empty ? request.DepartmentId : dto.DepartmentId;
+        // While a request is inside a workflow the stage owns its department, so an edit must not
+        // move it. Otherwise a requester answering a missing-information question would drag the
+        // request out of the department that is reviewing it — it would vanish from that queue
+        // while still pointing at that stage. The department the request is *addressed* to is
+        // OriginDepartmentId and does not change either.
+        if (!request.CurrentStageId.HasValue)
+            request.DepartmentId = dto.DepartmentId == Guid.Empty ? request.DepartmentId : dto.DepartmentId;
+
         request.PriorityId = dto.PriorityId == Guid.Empty ? request.PriorityId : dto.PriorityId;
         request.RequestTitle = dto.RequestTitle ?? request.RequestTitle;
         request.Descreption = dto.Descreption;
@@ -769,6 +776,32 @@ public class EngineerRequestService : IEngineerRequestService
                 };
                 await _db.EngineerRequestActivites.AddAsync(resetActivity);
                 await _db.SaveChangesAsync();
+            }
+        }
+        else if (isPendingInfo && request.CurrentStageId.HasValue)
+        {
+            // A workflow-driven request that was sent back for missing information resumes at the
+            // stage that asked, not at the beginning — the reviewer who raised the question is the
+            // one who needs to see it again.
+            var previousStatusId = request.StatusId;
+            var resumedStatusId = await _workflow.ResumeAfterInfoProvidedAsync(request);
+
+            if (resumedStatusId.HasValue)
+            {
+                await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
+                {
+                    EngineerRequestId = request.Id,
+                    EngineerId        = engineer?.Id,
+                    FromStatusId      = previousStatusId,
+                    StatusId          = resumedStatusId.Value,
+                    FromStageId       = request.CurrentStageId,
+                    ToStageId         = request.CurrentStageId,
+                    ActionType        = WorkflowActivityTypes.InfoProvided,
+                    Comments          = "The requester supplied the missing information."
+                });
+                await _db.SaveChangesAsync();
+
+                await NotifyStageOfResumedRequestAsync(request);
             }
         }
 
@@ -1391,10 +1424,14 @@ public class EngineerRequestService : IEngineerRequestService
         if (request.Status.Is(StatusKinds.Rejected))
             return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.RequestRejectedCannotAction]);
 
-        // ── Workflow-driven requests ──────────────────────────────────────────
-        // Once a request is running a configured workflow, the stage decides the status, so the
-        // caller sends approve/return/reject instead of a target statusId. Requests with no
-        // workflow fall through to the original behaviour below, unchanged.
+        // ── Requests still inside a workflow ─────────────────────────────────
+        // While a request is sitting at a stage, that stage decides the status, so the caller
+        // sends approve/return/reject instead of a target statusId.
+        //
+        // This only applies while the workflow is actually running. Completing the final stage
+        // clears CurrentStageId, so from that point the request falls through to the ordinary
+        // behaviour below and the department it was handed to can assign it, set a timeline and
+        // move it through its own statuses — which is the whole point of routing it there.
         if (request.CurrentStageId.HasValue)
         {
             if (WorkflowActions.IsWorkflowAction(actionDto.actionType))
@@ -1749,7 +1786,10 @@ public class EngineerRequestService : IEngineerRequestService
         return GenericResponse.SuccessResult(
             transition.IsCompletion ? "Request completed."
             : transition.IsRejection ? "Request rejected."
-            : "Stage approved — the request has moved to the next stage.");
+            : transition.IsInfoRequest ? "Sent back to the requester for the missing information."
+            : transition.ActivityType == WorkflowActivityTypes.StageReturned
+                ? "Request returned to an earlier stage."
+                : "Stage approved — the request has moved to the next stage.");
     }
 
     /// <summary>
@@ -1763,15 +1803,27 @@ public class EngineerRequestService : IEngineerRequestService
             var creatorUserId = request.Engineer?.ApplicationUserId ?? Guid.Empty;
             if (creatorUserId != Guid.Empty)
             {
-                var title = transition.IsRejection
-                    ? _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle]
-                    : _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle];
-                await _notificationService.SendNotificationToUserAsync(
-                    creatorUserId, title,
-                    _localizer[SharedResourcesKeys.NotificationRequestUpdatedBody], request.Id);
+                // An information request is aimed squarely at the requester and has to say what is
+                // missing, so it gets the missing-info wording and carries the reviewer's comment.
+                if (transition.IsInfoRequest)
+                {
+                    await _notificationService.SendNotificationToUserAsync(
+                        creatorUserId,
+                        _localizer[SharedResourcesKeys.NotificationMissingInfoTitle],
+                        transition.Comments ?? _localizer[SharedResourcesKeys.NotificationMissingInfoBody],
+                        request.Id);
+                }
+                else
+                {
+                    await _notificationService.SendNotificationToUserAsync(
+                        creatorUserId,
+                        _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle],
+                        _localizer[SharedResourcesKeys.NotificationRequestUpdatedBody], request.Id);
+                }
             }
 
-            if (transition.IsCompletion || transition.IsRejection) return;
+            // Nothing else to tell: the request is finished, dead, or parked with the requester.
+            if (transition.IsCompletion || transition.IsRejection || transition.IsInfoRequest) return;
             if (transition.ToDepartmentId is null || transition.ToDepartmentId == transition.FromDepartmentId) return;
 
             // Prefer the next department's team lead; with no lead, tell everyone in it.
@@ -1892,7 +1944,7 @@ public class EngineerRequestService : IEngineerRequestService
                 ExclusionReason = i.ExclusionReason,
                 AdjustedByName = i.AdjustedBy == null ? null : $"{i.AdjustedBy.nameEn} / {i.AdjustedBy.nameAr}",
                 AdjustedAt = i.AdjustedAt,
-                EffectiveQuantity = i.ApprovedQuantity ?? i.Quantity
+                EffectiveQuantity = i.EffectiveQuantity
             });
         }
 
@@ -1937,7 +1989,7 @@ public class EngineerRequestService : IEngineerRequestService
                     ? null
                     : $"{quantityCell.AdjustedBy.nameEn} / {quantityCell.AdjustedBy.nameAr}",
                 AdjustedAt = quantityCell.AdjustedAt,
-                EffectiveQuantity = quantityCell.ApprovedQuantity ?? requested,
+                EffectiveQuantity = quantityCell.IsExcluded ? 0 : quantityCell.ApprovedQuantity ?? requested,
 
                 // Every cell verbatim. The role guesses above are a convenience for the standard
                 // code/description/unit/quantity layout; a department can configure any columns it
@@ -2188,25 +2240,24 @@ public class EngineerRequestService : IEngineerRequestService
     }
 
     // ---------------- REASSIGN REQUEST ----------------
-    public async Task<GenericResponse> ReassignEngineerRequestAsync(Guid requestId, Guid currentUserId, ReassignEngineerRequestDto dto)
+    public async Task<ErrorOr<GenericResponse>> ReassignEngineerRequestAsync(Guid requestId, Guid currentUserId, ReassignEngineerRequestDto dto)
     {
         if (dto == null || dto.assignToId == Guid.Empty)
-            return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.CannotReassign]);
+            return Error.Validation("Request.AssigneeRequired",
+                "Choose the engineer to assign this request to.");
 
         var request = await _db.EngineerRequests
             .Include(r => r.Engineer)
             .Include(r => r.assignTo)
+            .Include(r => r.Department)
             .FirstOrDefaultAsync(r => r.Id == requestId);
 
         if (request is null)
-            return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.RequestNotFound]);
-
-        if (!request.assignToId.HasValue || request.assignToId.Value == Guid.Empty)
-            return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.CannotReassign]);
+            return Error.NotFound("Request.NotFound", _localizer[SharedResourcesKeys.RequestNotFound]);
 
         var departmentId = request.DepartmentId;
         if (!departmentId.HasValue)
-            return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.RequestNoDepartment]);
+            return Error.Validation("Request.NoDepartment", _localizer[SharedResourcesKeys.RequestNoDepartment]);
 
         var departmentHasTeamLead = await DepartmentHasTeamLeadAsync(departmentId.Value);
 
@@ -2230,21 +2281,58 @@ public class EngineerRequestService : IEngineerRequestService
                        .AnyAsync();
         }
 
-        var isAssigned = request.assignToId.Value == currentEngineerId;
+        var isCurrentlyAssigned = request.assignToId.HasValue && request.assignToId.Value != Guid.Empty;
+        var isAssignedToMe = isCurrentlyAssigned && request.assignToId!.Value == currentEngineerId;
 
+        // A workflow stage advance deliberately clears the assignee, so a request arriving in a
+        // department is unassigned and the receiving lead has to hand it to someone. This endpoint
+        // therefore covers both the first assignment and a later reassignment — refusing the
+        // unassigned case left workflow requests with no way to be distributed at all.
         if (departmentHasTeamLead)
         {
             if (!isManager)
-                return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.Unauthorized]);
+                return Error.Forbidden("Request.TeamLeadOnly",
+                    $"Only the team lead of {request.Department?.nameEn ?? "this request's department"} can assign it.");
+        }
+        else if (isCurrentlyAssigned)
+        {
+            // No team lead: only the person holding it may hand it on.
+            if (!isAssignedToMe)
+                return Error.Forbidden("Request.AssigneeOnly",
+                    "This request is assigned to another engineer, and the department has no team lead who could reassign it.");
         }
         else
         {
-            if (!isAssigned)
-                return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.Unauthorized]);
+            // No team lead and unassigned: any member of the department may take it on.
+            var isMember = await _db.EngineerDepartments
+                    .AnyAsync(ed => ed.EngineerId == currentEngineerId && ed.DepartmentId == departmentId.Value)
+                || await _db.Engineers
+                    .AnyAsync(e => e.Id == currentEngineerId && e.DepartmentId == departmentId.Value);
+
+            if (!isMember)
+                return Error.Forbidden("Request.NotInDepartment",
+                    $"This request is with {request.Department?.nameEn ?? "another department"}, so it cannot be assigned from here.");
         }
 
-        if (request.assignToId.Value == dto.assignToId)
-            return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.CannotReassign]);
+        if (isCurrentlyAssigned && request.assignToId!.Value == dto.assignToId)
+            return Error.Validation("Request.AlreadyAssigned",
+                "This request is already assigned to that engineer.");
+
+        // The assignee has to belong to the department that currently holds the request —
+        // otherwise it disappears into a department that does not own it and nobody there can act.
+        var assignee = await _db.Engineers.AsNoTracking()
+            .FirstOrDefaultAsync(e => e.Id == dto.assignToId && !e.IsDeleted);
+
+        if (assignee is null)
+            return Error.NotFound("Engineer.NotFound", "The selected engineer was not found.");
+
+        var assigneeInDepartment = await _db.EngineerDepartments
+                .AnyAsync(ed => ed.EngineerId == dto.assignToId && ed.DepartmentId == departmentId.Value)
+            || assignee.DepartmentId == departmentId.Value;
+
+        if (!assigneeInDepartment)
+            return Error.Validation("Engineer.NotInDepartment",
+                $"{assignee.nameEn} is not a member of {request.Department?.nameEn ?? "this request's department"}.");
 
         request.assignToId = dto.assignToId;
 
@@ -2272,6 +2360,16 @@ public class EngineerRequestService : IEngineerRequestService
         }
 
         return GenericResponse.SuccessResult(_localizer[SharedResourcesKeys.ActionTakenSuccess]);
+    }
+
+    /// <summary>
+    /// Tells the stage that was waiting on information that the requester has answered, so the
+    /// reviewer who asked knows it is actionable again.
+    /// </summary>
+    private async Task NotifyStageOfResumedRequestAsync(EngineerRequest request)
+    {
+        if (!request.DepartmentId.HasValue) return;
+        await NotifyDepartmentOfNewRequestAsync(request.DepartmentId.Value, request.Id);
     }
 
     /// <summary>
@@ -2978,6 +3076,11 @@ public class EngineerRequestService : IEngineerRequestService
                 ConstructionItemId = i.ConstructionItemId,
                 Quantity = i.Quantity,
                 ReceivedQuantity = i.ReceivedQuantity,
+                ApprovedQuantity = i.ApprovedQuantity,
+                IsExcluded = i.IsExcluded,
+                ExclusionReason = i.ExclusionReason,
+                AdjustedAt = i.AdjustedAt,
+                EffectiveQuantity = i.EffectiveQuantity,
                 ConstructionItem = i.ConstructionItem == null ? null : new GetConstructionItemDto
                 {
                     Id = i.ConstructionItem.Id,
@@ -2999,7 +3102,12 @@ public class EngineerRequestService : IEngineerRequestService
                     value = i.value,
                     Order = i.DepartmentSpecialField != null ? i.DepartmentSpecialField.Order : 0,
                     ListGroupKey = i.DepartmentSpecialField != null ? i.DepartmentSpecialField.ListGroupKey : null,
-                    ReceivedQuantity = i.ReceivedQuantity
+                    ReceivedQuantity = i.ReceivedQuantity,
+                    ApprovedQuantity = i.ApprovedQuantity,
+                    IsExcluded = i.IsExcluded,
+                    ExclusionReason = i.ExclusionReason,
+                    AdjustedAt = i.AdjustedAt,
+                    EffectiveQuantity = i.EffectiveQuantity
                 }).ToList(),
             EngineerRequestNotes = r.EngineerRequestNotes == null ? new() : r.EngineerRequestNotes.Select(n => new GetEngineerRequestNotesDto
             {

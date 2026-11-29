@@ -122,6 +122,7 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
         public void Configure(EntityTypeBuilder<EngineerRequestSpecialFieldListItem> builder)
         {
             builder.Property(i => i.ExclusionReason).HasMaxLength(500);
+            builder.Ignore(i => i.EffectiveQuantity);
             builder.HasOne(i => i.AdjustedBy).WithMany()
                 .HasForeignKey(i => i.AdjustedById).OnDelete(DeleteBehavior.Restrict);
         }

@@ -37,7 +37,10 @@ namespace Contracting.Domain.Entities.business
         public Engineer? AdjustedBy { get; set; }
         public DateTimeOffset? AdjustedAt { get; set; }
 
-        /// <summary>Quantity downstream stages should work from.</summary>
-        public int EffectiveQuantity => ApprovedQuantity ?? Quantity;
+        /// <summary>
+        /// Quantity downstream stages should work from. Zero once the line is excluded, so a
+        /// caller that reads only this number cannot order something a review struck off.
+        /// </summary>
+        public int EffectiveQuantity => IsExcluded ? 0 : ApprovedQuantity ?? Quantity;
     }
 }

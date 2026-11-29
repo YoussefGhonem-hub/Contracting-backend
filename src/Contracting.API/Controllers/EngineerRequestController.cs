@@ -235,8 +235,11 @@ namespace Contracting.API.Controllers
             var command = new TakeActionRequestCommand(requestId, dto);
             var result = await _mediator.Send(command);
 
+            // Return what actually happened. This used to always say "Request approved
+            // successfully", which is wrong for every action that is not an approval — a request
+            // sent back for missing information reported itself as approved.
             return result.Match(
-                success => Ok(new { Message = "Request approved successfully" }),
+                success => Ok(new { Message = success.Message ?? "Action completed successfully" }),
                 errors => Problem(errors)
             );
         }

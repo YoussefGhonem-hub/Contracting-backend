@@ -74,7 +74,9 @@ namespace Contracting.Infrustructure.Inteface.business
 
         // Action on request (approve/reject) - creates entry in action table
         Task<GenericResponse> TakeActionOnRequestAsync(Guid requestId, Guid currentUserId, TakeActionRequestDto actionDto);
-        Task<GenericResponse> ReassignEngineerRequestAsync(Guid requestId, Guid currentUserId, ReassignEngineerRequestDto dto);
+        // Assigns an unassigned request, or hands an assigned one to someone else. Returns typed
+        // errors so a refusal reaches the client as 400/403/404 with its reason, not a bare 500.
+        Task<ErrorOr<GenericResponse>> ReassignEngineerRequestAsync(Guid requestId, Guid currentUserId, ReassignEngineerRequestDto dto);
         
         // Get activities for a request
         Task<List<GetEngineerRequestActiviteDto>> GetRequestActivitiesAsync(Guid requestId);

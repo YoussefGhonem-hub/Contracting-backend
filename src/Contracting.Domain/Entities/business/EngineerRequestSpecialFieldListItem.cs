@@ -42,5 +42,17 @@ namespace Contracting.Domain.Entities.business
         public Guid? AdjustedById { get; set; }
         public Engineer? AdjustedBy { get; set; }
         public DateTimeOffset? AdjustedAt { get; set; }
+
+        /// <summary>
+        /// The quantity everything downstream should work from: what the review approved, or the
+        /// submitted value when it has not been reviewed. Null on a cell that holds no quantity
+        /// (the code, description and unit cells of a row).
+        ///
+        /// Zero once the line is excluded, so a caller that reads only this number cannot order
+        /// something a review struck off.
+        /// </summary>
+        public int? EffectiveQuantity => IsExcluded
+            ? 0
+            : ApprovedQuantity ?? (int.TryParse(value, out var submitted) ? submitted : null);
     }
 }

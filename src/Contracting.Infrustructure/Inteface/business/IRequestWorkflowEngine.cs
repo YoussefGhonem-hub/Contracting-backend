@@ -45,6 +45,16 @@ namespace Contracting.Infrustructure.Inteface.business
         void Apply(IWorkflowDrivenRequest request, WorkflowTransition transition);
 
         /// <summary>
+        /// Puts a request that was sent back for missing information into its stage's status
+        /// again, so the reviewer who asked sees it as actionable. Call it after the requester has
+        /// updated the request. Returns the status it moved to, or null when the request was not
+        /// waiting on anything. Does not save.
+        /// </summary>
+        Task<Guid?> ResumeAfterInfoProvidedAsync(
+            IWorkflowDrivenRequest request,
+            CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Where the request stands and what the caller may do. <paramref name="history"/> is the
         /// request's own activity rows mapped into a common shape by the caller.
         /// </summary>
@@ -80,6 +90,12 @@ namespace Contracting.Infrustructure.Inteface.business
         public bool IsCompletion { get; init; }
         /// <summary>The request was rejected.</summary>
         public bool IsRejection { get; init; }
+
+        /// <summary>
+        /// The reviewer asked the requester for missing information. The request keeps its stage
+        /// and department and only changes status, so it resumes where it paused.
+        /// </summary>
+        public bool IsInfoRequest { get; init; }
 
         /// <summary>
         /// Set when completion lands on a department with RequiresGoodsReceipt — the caller should
