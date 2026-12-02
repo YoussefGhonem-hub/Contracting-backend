@@ -34,6 +34,16 @@ namespace Contracting.Domain.Entities.business
             set => StatusId = value;
         }
 
+        Guid? IWorkflowDrivenRequest.WorkflowAssignedToId => AssignedToId;
+
+        /// <summary>
+        /// Engineer the request is assigned to, set by the team lead via assign/reassign — the same
+        /// field the other request types carry. Nullable, so every row that predates it is valid
+        /// and an unassigned request behaves exactly as it always did.
+        /// </summary>
+        public Guid? AssignedToId { get; set; }
+        public Engineer? AssignedTo { get; set; }
+
         public Guid? SourceProjectId { get; set; }
         public Project? SourceProject { get; set; }
         public string? SourceWarehouse { get; set; }

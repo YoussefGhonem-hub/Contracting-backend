@@ -11,6 +11,11 @@ namespace Contracting.Domain.Common
     /// <see cref="WorkflowStatusId"/> exists because the concrete types disagree on nullability
     /// (<c>EngineerRequest.StatusId</c> is non-nullable, the others are not). Each type
     /// implements it explicitly so EF never maps it as a column of its own.
+    ///
+    /// <see cref="WorkflowAssignedToId"/> is likewise an alias: the types name their assignee field
+    /// differently (<c>assignToId</c> / <c>AssignedToId</c>) and transfer requests have none at
+    /// all. The engine needs it to let a team lead delegate a stage to one of their own engineers,
+    /// so it is read-only here — assignment itself stays with each service.
     /// </summary>
     public interface IWorkflowDrivenRequest
     {
@@ -20,5 +25,6 @@ namespace Contracting.Domain.Common
         Guid? DepartmentId { get; set; }
         Guid? OriginDepartmentId { get; set; }
         Guid? WorkflowStatusId { get; set; }
+        Guid? WorkflowAssignedToId { get; }
     }
 }

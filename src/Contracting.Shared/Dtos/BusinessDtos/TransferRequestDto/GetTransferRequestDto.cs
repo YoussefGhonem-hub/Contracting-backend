@@ -1,4 +1,5 @@
 using Contracting.Shared.Dtos;
+using Contracting.Shared.Dtos.MasterDtos.DepartmentDtos;
 using Contracting.Shared.Dtos.MasterDtos.ProjectDtos;
 using Contracting.Shared.Dtos.MasterDtos.EngineerDto;
 using Contracting.Shared.Dtos.MasterDtos.StatusDtos;
@@ -19,6 +20,22 @@ namespace Contracting.Shared.BusinessDtos.TransferRequestDto
         public string? DestinationWarehouse { get; set; }
         public Guid? RequestedById { get; set; }
         public GetEngineerDto? RequestedBy { get; set; }
+
+        /// <summary>
+        /// The department that holds this request **right now**. While a configured workflow is
+        /// running this is the current stage's department, so it moves as the request advances —
+        /// exactly as it does on the other request types. Clients group and route by this.
+        /// </summary>
+        public Guid? DepartmentId { get; set; }
+        public GetDepartmentDto? Department { get; set; }
+
+        /// <summary>The department the request started in. Null on rows that predate workflows.</summary>
+        public Guid? OriginDepartmentId { get; set; }
+        public GetDepartmentDto? OriginDepartment { get; set; }
+
+        /// <summary>Engineer the request is assigned to, as on the other request types.</summary>
+        public Guid? AssignedToId { get; set; }
+        public GetEngineerDto? AssignedTo { get; set; }
         public string? Notes { get; set; }
         public Guid? StatusId { get; set; }
         public GetDropDownStatusDto? Status { get; set; }

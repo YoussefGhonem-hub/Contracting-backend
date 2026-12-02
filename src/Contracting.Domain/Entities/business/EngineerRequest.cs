@@ -33,6 +33,8 @@ namespace Contracting.Domain.Entities.business
             set { if (value.HasValue) StatusId = value.Value; }
         }
 
+        Guid? IWorkflowDrivenRequest.WorkflowAssignedToId => assignToId;
+
         public Guid? PriorityId { get; set; }
         public Priority? Priority { get; set; }
         public Guid? EngineerId { get; set; }

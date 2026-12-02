@@ -121,4 +121,79 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public int ExcludedCount { get; set; }
         public List<RequestItemReviewContextDto> Items { get; set; } = new();
     }
+
+    // ── The same review for the other request types ──────────────────────────
+    //
+    // Financial clearances, labor attendance sheets and transfer requests each hold plain,
+    // strongly typed line rows rather than the engineer request's configurable special fields, and
+    // the figure under review is a decimal (a quantity on a transfer, money on the other two)
+    // rather than an integer quantity. These DTOs are therefore a decimal sibling of the types
+    // above, with one shape across all three so a single client screen can serve them:
+    // <see cref="LineItemReviewContextDto.AmountKind"/> says what the figure means.
+
+    public class ReviewLineItemsDto
+    {
+        public List<ReviewLineItemDto> Items { get; set; } = new();
+        /// <summary>Optional note recorded once on the activity log for the whole review.</summary>
+        public string? Comments { get; set; }
+    }
+
+    public class ReviewLineItemDto
+    {
+        /// <summary>The line's own row id, as returned by the review-context endpoint.</summary>
+        public Guid ItemId { get; set; }
+
+        /// <summary>
+        /// The figure being approved. Null leaves the requested figure standing. Must be 0 or more
+        /// and not above what was requested — a review may cut, never inflate.
+        /// </summary>
+        public decimal? ApprovedAmount { get; set; }
+
+        /// <summary>Strike the line off. The row is kept on the request, visibly excluded.</summary>
+        public bool IsExcluded { get; set; }
+
+        /// <summary>Required when <see cref="IsExcluded"/> is true.</summary>
+        public string? ExclusionReason { get; set; }
+    }
+
+    /// <summary>One line as the review screen needs it, for the non-engineer request types.</summary>
+    public class LineItemReviewContextDto
+    {
+        public Guid ItemId { get; set; }
+
+        /// <summary>What the figure under review means: Quantity | Value | Amount.</summary>
+        public string AmountKind { get; set; } = string.Empty;
+
+        public string? Code { get; set; }
+        public string? Name { get; set; }
+        public string? Unit { get; set; }
+        public string? Notes { get; set; }
+
+        public decimal RequestedAmount { get; set; }
+
+        // Current review state of the line.
+        public decimal? ApprovedAmount { get; set; }
+        public bool IsExcluded { get; set; }
+        public string? ExclusionReason { get; set; }
+        public string? AdjustedByName { get; set; }
+        public DateTimeOffset? AdjustedAt { get; set; }
+
+        /// <summary>What downstream stages work from — zero when the line is excluded.</summary>
+        public decimal EffectiveAmount { get; set; }
+    }
+
+    public class LineItemReviewSummaryDto
+    {
+        public int ItemCount { get; set; }
+        public int AdjustedCount { get; set; }
+        public int ExcludedCount { get; set; }
+
+        /// <summary>Sum of <see cref="LineItemReviewContextDto.RequestedAmount"/>.</summary>
+        public decimal RequestedTotal { get; set; }
+
+        /// <summary>Sum of <see cref="LineItemReviewContextDto.EffectiveAmount"/>.</summary>
+        public decimal EffectiveTotal { get; set; }
+
+        public List<LineItemReviewContextDto> Items { get; set; } = new();
+    }
 }

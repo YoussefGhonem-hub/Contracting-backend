@@ -5,11 +5,13 @@ using Contracting.Infrustructure.Inteface.business;
 using Contracting.Infrustructure.Inteface.Helper;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.BusinessDtos.EngineerRequestNotesDtos;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Shared.BusinessDtos.TransferRequestDto;
 using Contracting.Shared.Common;
 using Contracting.Shared.Constants;
 using Contracting.Shared.CurrentUser;
 using Contracting.Shared.Dtos;
+using Contracting.Shared.Dtos.MasterDtos.DepartmentDtos;
 using Contracting.Shared.Dtos.MasterDtos.EngineerDto;
 using Contracting.Shared.Dtos.MasterDtos.ProjectDtos;
 using Contracting.Shared.Dtos.MasterDtos.StatusDtos;
@@ -140,8 +142,21 @@ namespace Contracting.Infrustructure.Features.business
                 .FirstOrDefaultAsync(r => r.Id == dto.Id && !r.IsDeleted);
 
             if (request is null) return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
-            if (request.StatusId != s.New)
-                return Error.Validation("TransferRequest.CannotEdit", "Only PendingReceipt requests can be edited.");
+
+            // Missing Information is editable for the same reason it is on every other request
+            // type: a reviewer who sends a request back for more detail has to leave the requester
+            // able to supply it. Without this, `missing_info` on a transfer request was a dead end.
+            if (request.StatusId != s.New && request.StatusId != s.MissingInformation)
+                return Error.Validation("TransferRequest.CannotEdit",
+                    "Only PendingReceipt or missing-information requests can be edited.");
+
+            bool wasInMissingInfo = request.StatusId == s.MissingInformation;
+
+            // A transfer running a configured workflow resumes at the stage that asked for the
+            // information, taking that stage's own status, so it picks up where it paused.
+            Guid? resumedStatusId = null;
+            if (wasInMissingInfo && request.CurrentStageId.HasValue)
+                resumedStatusId = await _workflow.ResumeAfterInfoProvidedAsync(request);
 
             if (dto.RequestDate.HasValue) request.RequestDate = dto.RequestDate.Value;
             if (dto.SourceProjectId.HasValue) request.SourceProjectId = dto.SourceProjectId == Guid.Empty ? null : dto.SourceProjectId;
@@ -179,6 +194,42 @@ namespace Contracting.Infrustructure.Features.business
                         });
             }
 
+            if (wasInMissingInfo)
+            {
+                var engineer = await _db.Engineers.AsNoTracking()
+                    .FirstOrDefaultAsync(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty));
+
+                if (resumedStatusId.HasValue)
+                {
+                    // ResumeAfterInfoProvidedAsync already put the stage's status on the tracked
+                    // entity; the stage is carried on both sides because nothing moved.
+                    await _db.TransferRequestActivities.AddAsync(new TransferRequestActivity
+                    {
+                        TransferRequestId = request.Id,
+                        EngineerId        = engineer?.Id,
+                        FromStatusId      = s.MissingInformation,
+                        ToStatusId        = resumedStatusId.Value,
+                        FromStageId       = request.CurrentStageId,
+                        ToStageId         = request.CurrentStageId,
+                        ActionType        = WorkflowActivityTypes.InfoProvided,
+                        Comments          = "The requester supplied the missing information."
+                    });
+                }
+                else
+                {
+                    // No workflow: back to the ordinary pending state, as the other types do.
+                    request.StatusId = s.New;
+                    await _db.TransferRequestActivities.AddAsync(new TransferRequestActivity
+                    {
+                        TransferRequestId = request.Id,
+                        EngineerId        = engineer?.Id,
+                        FromStatusId      = s.MissingInformation,
+                        ToStatusId        = s.New,
+                        ActionType        = "Resubmit"
+                    });
+                }
+            }
+
             await _db.SaveChangesAsync();
             return await GetByIdAsync(request.Id);
         }
@@ -202,6 +253,9 @@ namespace Contracting.Infrustructure.Features.business
                 .Include(r => r.SourceProject)
                 .Include(r => r.DestinationProject)
                 .Include(r => r.RequestedBy)
+                .Include(r => r.AssignedTo)
+                .Include(r => r.Department)
+                .Include(r => r.OriginDepartment)
                 .Include(r => r.Status)
                 .Include(r => r.Items)
                 .Include(r => r.Attachments)
@@ -215,12 +269,347 @@ namespace Contracting.Infrustructure.Features.business
             return MapToDto(request);
         }
 
+        /// <summary>
+        /// Where this transfer sits in its workflow, and what the caller may do about it — the same
+        /// contract as the engineer-request endpoint of the same name, so one client screen serves
+        /// both. <c>hasWorkflow = false</c> means no workflow is configured for this request type,
+        /// and the client keeps its existing status-based UI.
+        ///
+        /// Scoped exactly like <c>GetByIdAsync</c> above, which applies no per-department filter of
+        /// its own — this endpoint deliberately does not introduce one.
+        /// </summary>
+        public async Task<ErrorOr<RequestWorkflowStateDto>> GetWorkflowStateAsync(
+            Guid id, CancellationToken cancellationToken = default)
+        {
+            var request = await _db.TransferRequests
+                .Include(r => r.Activities).ThenInclude(a => a.Engineer)
+                .Where(r => r.Id == id && !r.IsDeleted)
+                .AsSplitQuery()
+                .AsNoTracking()
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (request is null)
+                return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
+
+            var history = (request.Activities ?? new List<TransferRequestActivity>())
+                .Select(a => new WorkflowStagePass(
+                    a.FromStageId,
+                    a.ToStageId,
+                    a.ActionType,
+                    a.EngineerId,
+                    a.Engineer == null ? null : $"{a.Engineer.nameEn} / {a.Engineer.nameAr}",
+                    a.CreatedDate,
+                    a.Comments));
+
+            return await _workflow.GetStateAsync(request, history, cancellationToken);
+        }
+
+        // ---------------- ASSIGNMENT ----------------
+
+        /// <summary>
+        /// Assigns the transfer request to an engineer, or hands it to a different one. Covers the
+        /// first assignment as well as a later change, because a workflow stage advance clears the
+        /// assignee and the receiving team lead has to be able to distribute the work. Same rules
+        /// as the other request types' reassign.
+        /// </summary>
+        public async Task<ErrorOr<GetTransferRequestDto>> ReassignAsync(
+            Guid id, ReassignTransferRequestDto dto)
+        {
+            if (dto is null || dto.AssignedToId == Guid.Empty)
+                return Error.Validation("TransferRequest.AssignedToRequired",
+                    "Choose the engineer to assign this request to.");
+
+            var request = await _db.TransferRequests
+                .FirstOrDefaultAsync(r => r.Id == id && !r.IsDeleted);
+
+            if (request is null)
+                return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
+
+            if (string.IsNullOrEmpty(CurrentUser.UserId) || !Guid.TryParse(CurrentUser.UserId, out var currentUserId))
+                return Error.Unauthorized("Auth.Unauthorized", "User is not authenticated.");
+
+            var newAssignee = await _db.Engineers.AsNoTracking()
+                .FirstOrDefaultAsync(e => e.Id == dto.AssignedToId && !e.IsDeleted);
+            if (newAssignee is null)
+                return Error.NotFound("TransferRequest.EngineerNotFound", "Assigned engineer not found.");
+
+            if (request.AssignedToId == dto.AssignedToId)
+                return Error.Validation("TransferRequest.AlreadyAssigned",
+                    "The request is already assigned to this engineer.");
+
+            var actingEngineer = await _db.Engineers.AsNoTracking()
+                .FirstOrDefaultAsync(e => e.ApplicationUserId == currentUserId);
+
+            var isCurrentlyAssigned = request.AssignedToId.HasValue
+                                   && request.AssignedToId.Value != Guid.Empty;
+
+            if (request.DepartmentId.HasValue && actingEngineer != null)
+            {
+                var departmentId = request.DepartmentId.Value;
+                var isManager = await IsEngineerTeamLeadOfDepartmentAsync(actingEngineer.Id, departmentId);
+                var isCurrentAssignee = isCurrentlyAssigned
+                                     && request.AssignedToId == actingEngineer.Id;
+
+                if (await DepartmentHasTeamLeadAsync(departmentId))
+                {
+                    if (!isManager && !isCurrentAssignee)
+                        return Error.Forbidden("TransferRequest.TeamLeadOnly",
+                            "Only the department team lead or the current assignee can reassign this request.");
+                }
+                else if (isCurrentlyAssigned)
+                {
+                    if (!isCurrentAssignee)
+                        return Error.Forbidden("TransferRequest.AssigneeOnly",
+                            "This request is assigned to another engineer, and the department has no team lead who could reassign it.");
+                }
+                else
+                {
+                    var isMember = await _db.EngineerDepartments
+                            .AnyAsync(ed => ed.EngineerId == actingEngineer.Id && ed.DepartmentId == departmentId)
+                        || await _db.Engineers
+                            .AnyAsync(e => e.Id == actingEngineer.Id && e.DepartmentId == departmentId);
+
+                    if (!isMember)
+                        return Error.Forbidden("TransferRequest.NotInDepartment",
+                            "This request is with another department, so it cannot be assigned from here.");
+                }
+
+                var assigneeInDepartment = await _db.EngineerDepartments
+                        .AnyAsync(ed => ed.EngineerId == dto.AssignedToId && ed.DepartmentId == departmentId)
+                    || newAssignee.DepartmentId == departmentId;
+
+                if (!assigneeInDepartment)
+                    return Error.Validation("TransferRequest.AssigneeNotInDepartment",
+                        $"{newAssignee.nameEn} is not a member of the department that holds this request.");
+            }
+
+            request.AssignedToId = dto.AssignedToId;
+
+            await _db.TransferRequestActivities.AddAsync(new TransferRequestActivity
+            {
+                TransferRequestId = request.Id,
+                EngineerId        = actingEngineer?.Id,
+                FromStatusId      = request.StatusId,
+                ToStatusId        = request.StatusId ?? Guid.Empty,
+                FromStageId       = request.CurrentStageId,
+                ToStageId         = request.CurrentStageId,
+                ActionType        = isCurrentlyAssigned ? "reassign" : "assign",
+                Comments          = dto.Comments
+            });
+
+            await _db.SaveChangesAsync();
+
+            try
+            {
+                if (newAssignee.ApplicationUserId != Guid.Empty)
+                    await _notificationService.SendNotificationToUserAsync(
+                        newAssignee.ApplicationUserId,
+                        "Transfer Request Assigned",
+                        $"Transfer request {request.RequestNumber} has been assigned to you.",
+                        request.Id,
+                        request.DepartmentId);
+            }
+            catch (Exception ex)
+            {
+                // A failed push must never undo an assignment that is already committed.
+                _logger.LogError(ex,
+                    "TransferRequest {RequestId}: failed to notify the new assignee.", request.Id);
+            }
+
+            return await GetByIdAsync(request.Id);
+        }
+
+        /// <summary>
+        /// Does this department have a team lead who could actually act? A soft-deleted engineer
+        /// cannot sign in, so one must not count — the department would look led while nobody
+        /// could act on its requests.
+        /// </summary>
+        private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId)
+        {
+            var viaDeptRole = await _db.EngineerDepartments
+                .AnyAsync(ed => ed.DepartmentId == departmentId
+                             && ed.Engineer != null && !ed.Engineer.IsDeleted
+                             && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer);
+            if (viaDeptRole) return true;
+
+            return await (from eng in _db.Engineers
+                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                          join role in _db.Roles on userRole.RoleId equals role.Id
+                          where eng.DepartmentId == departmentId
+                                && role.Name == RoleNames.Teamleadengineer
+                          select eng.Id).AnyAsync();
+        }
+
+        /// <summary>Mirrors <see cref="DepartmentHasTeamLeadAsync"/> for a single engineer, so the
+        /// two can never disagree about who leads a department.</summary>
+        private async Task<bool> IsEngineerTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId)
+        {
+            var viaDeptRole = await _db.EngineerDepartments
+                .AnyAsync(ed => ed.EngineerId == engineerId
+                             && ed.DepartmentId == departmentId
+                             && ed.Engineer != null && !ed.Engineer.IsDeleted
+                             && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer);
+            if (viaDeptRole) return true;
+
+            return await (from eng in _db.Engineers
+                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                          join role in _db.Roles on userRole.RoleId equals role.Id
+                          where eng.Id == engineerId
+                                && eng.DepartmentId == departmentId
+                                && role.Name == RoleNames.Teamleadengineer
+                          select eng.Id).AnyAsync();
+        }
+
+        // ---------------- COST CONTROL / FINANCE LINE REVIEW ----------------
+
+        /// <summary>
+        /// What the review screen needs per transferred line, and the current review state.
+        /// Read-only, and scoped exactly like <c>GetByIdAsync</c>, which applies no per-department
+        /// filter of its own.
+        /// </summary>
+        public async Task<ErrorOr<LineItemReviewSummaryDto>> GetLineItemReviewContextAsync(
+            Guid id, CancellationToken cancellationToken = default)
+        {
+            var request = await _db.TransferRequests
+                .Include(r => r.Items).ThenInclude(i => i.AdjustedBy)
+                .Where(r => r.Id == id && !r.IsDeleted)
+                .AsSplitQuery()
+                .AsNoTracking()
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (request is null)
+                return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
+
+            return BuildLineReviewSummary(request.Items);
+        }
+
+        /// <summary>
+        /// Applies a reviewer's decisions: cut a transferred quantity, or strike a line off with a
+        /// reason. The requested quantity is never overwritten and no row is ever deleted, so the
+        /// original request stays auditable and the requester can see what was cut and why.
+        /// </summary>
+        public async Task<ErrorOr<LineItemReviewSummaryDto>> ReviewLineItemsAsync(
+            Guid id, ReviewLineItemsDto dto, CancellationToken cancellationToken = default)
+        {
+            var request = await _db.TransferRequests
+                .Include(r => r.Items)
+                .FirstOrDefaultAsync(r => r.Id == id && !r.IsDeleted, cancellationToken);
+
+            if (request is null)
+                return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
+
+            var stage = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
+            if (stage.IsError) return stage.Errors;
+
+            if (dto.Items is null || dto.Items.Count == 0)
+                return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
+
+            var engineerId = await _db.Engineers
+                .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
+                .Select(e => (Guid?)e.Id)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            var now = DateTimeHelper.Now;
+            var unresolved = new List<Guid>();
+            var adjusted = 0;
+
+            foreach (var decision in dto.Items)
+            {
+                if (decision.IsExcluded && string.IsNullOrWhiteSpace(decision.ExclusionReason))
+                    return Error.Validation("Review.ReasonRequired",
+                        "A reason is required for every item being excluded.");
+
+                var item = request.Items?.FirstOrDefault(i => i.Id == decision.ItemId);
+                if (item is null) { unresolved.Add(decision.ItemId); continue; }
+
+                if (decision.ApprovedAmount.HasValue)
+                {
+                    if (decision.ApprovedAmount.Value < 0)
+                        return Error.Validation("Review.NegativeAmount",
+                            "An approved quantity cannot be negative.");
+
+                    // A review exists to cut a request down to what is approved, not to inflate it.
+                    if (decision.ApprovedAmount.Value > item.Quantity)
+                        return Error.Validation("Review.AboveRequested",
+                            $"Approved quantity ({decision.ApprovedAmount}) cannot exceed the requested quantity ({item.Quantity}).");
+
+                    item.ApprovedQuantity = decision.ApprovedAmount.Value;
+                }
+
+                item.IsExcluded = decision.IsExcluded;
+                item.ExclusionReason = decision.IsExcluded ? decision.ExclusionReason : null;
+                item.AdjustedById = engineerId;
+                item.AdjustedAt = now;
+                adjusted++;
+            }
+
+            if (unresolved.Count > 0)
+                return Error.NotFound("Review.ItemNotFound",
+                    $"Item(s) {string.Join(", ", unresolved)} are not on this transfer request.");
+
+            var excludedCount = dto.Items.Count(i => i.IsExcluded);
+            await _db.TransferRequestActivities.AddAsync(new TransferRequestActivity
+            {
+                TransferRequestId = request.Id,
+                EngineerId        = engineerId,
+                FromStatusId      = request.StatusId,
+                ToStatusId        = request.StatusId ?? Guid.Empty,
+                FromStageId       = stage.Value.Id,
+                ToStageId         = stage.Value.Id,
+                ActionType        = WorkflowActivityTypes.ItemsAdjusted,
+                Comments          = string.IsNullOrWhiteSpace(dto.Comments)
+                    ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
+                    : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+            }, cancellationToken);
+
+            await _db.SaveChangesAsync(cancellationToken);
+
+            return await GetLineItemReviewContextAsync(id, cancellationToken);
+        }
+
+        private static LineItemReviewSummaryDto BuildLineReviewSummary(
+            ICollection<TransferRequestItem>? items)
+        {
+            var rows = (items ?? new List<TransferRequestItem>())
+                .Select(i => new LineItemReviewContextDto
+                {
+                    ItemId          = i.Id,
+                    AmountKind      = "Quantity",
+                    Code            = i.ItemCode,
+                    Name            = i.ItemName,
+                    Unit            = i.Unit,
+                    Notes           = i.Notes,
+                    RequestedAmount = i.Quantity,
+                    ApprovedAmount  = i.ApprovedQuantity,
+                    IsExcluded      = i.IsExcluded,
+                    ExclusionReason = i.ExclusionReason,
+                    AdjustedByName  = i.AdjustedBy == null
+                        ? null : $"{i.AdjustedBy.nameEn} / {i.AdjustedBy.nameAr}",
+                    AdjustedAt      = i.AdjustedAt,
+                    EffectiveAmount = i.EffectiveQuantity
+                })
+                .ToList();
+
+            return new LineItemReviewSummaryDto
+            {
+                ItemCount      = rows.Count,
+                AdjustedCount  = rows.Count(r => r.ApprovedAmount.HasValue || r.IsExcluded),
+                ExcludedCount  = rows.Count(r => r.IsExcluded),
+                RequestedTotal = rows.Sum(r => r.RequestedAmount),
+                EffectiveTotal = rows.Sum(r => r.EffectiveAmount),
+                Items          = rows
+            };
+        }
+
         public async Task<PaginatedList<GetTransferRequestDto>> GetAllAsync(TransferRequestFilterDto filter)
         {
             var query = _db.TransferRequests
                 .Include(r => r.SourceProject)
                 .Include(r => r.DestinationProject)
                 .Include(r => r.RequestedBy).ThenInclude(e => e.Department)
+                .Include(r => r.AssignedTo)
+                .Include(r => r.Department)
+                .Include(r => r.OriginDepartment)
                 .Include(r => r.Status)
                 .Include(r => r.Items)
                 .Include(r => r.Attachments)
@@ -267,6 +656,9 @@ namespace Contracting.Infrustructure.Features.business
             if (filter.StatusId.HasValue)
                 query = query.Where(r => r.StatusId == filter.StatusId);
 
+            if (filter.DepartmentId.HasValue)
+                query = query.Where(r => r.DepartmentId == filter.DepartmentId);
+
             if (filter.SourceProjectId.HasValue)
                 query = query.Where(r => r.SourceProjectId == filter.SourceProjectId);
 
@@ -299,6 +691,9 @@ namespace Contracting.Infrustructure.Features.business
             var s = await StatusResolver.LoadRequestStatusIdsAsync(_db);
             var request = await _db.TransferRequests
                 .Include(r => r.RequestedBy).ThenInclude(e => e!.Department)
+                .Include(r => r.AssignedTo)
+                .Include(r => r.Department)
+                .Include(r => r.OriginDepartment)
                 .FirstOrDefaultAsync(r => r.Id == id && !r.IsDeleted);
 
             if (request is null) return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
@@ -581,6 +976,25 @@ namespace Contracting.Infrustructure.Features.business
             var transition = prepared.Value;
             _workflow.Apply(request, transition);
 
+            // The request moved department, so the previous stage's assignee is no longer the right
+            // owner — it lands in the new department's queue unassigned.
+            if (transition.ToDepartmentId != transition.FromDepartmentId)
+            {
+                request.AssignedToId = null;
+            }
+            else if (!request.AssignedToId.HasValue || request.AssignedToId.Value == Guid.Empty)
+            {
+                // A department with no team lead has nobody to distribute work, so its stage shows
+                // to every member and whoever acts first takes it — the same claim-by-acting rule
+                // the other request types apply, so a lead-less department is not a dead end.
+                var stageDepartmentId = transition.ToDepartmentId ?? transition.FromDepartmentId;
+                if (stageDepartmentId.HasValue && engineer is not null
+                    && !await DepartmentHasTeamLeadAsync(stageDepartmentId.Value))
+                {
+                    request.AssignedToId = engineer.Id;
+                }
+            }
+
             _db.TransferRequestActivities.Add(new TransferRequestActivity
             {
                 TransferRequestId = request.Id,
@@ -622,6 +1036,12 @@ namespace Contracting.Infrustructure.Features.business
             DestinationWarehouse = r.DestinationWarehouse,
             RequestedById = r.RequestedById,
             RequestedBy = r.RequestedBy is null ? null : new GetEngineerDto { Id = r.RequestedBy.Id, nameEn = r.RequestedBy.nameEn, nameAr = r.RequestedBy.nameAr },
+            DepartmentId = r.DepartmentId,
+            Department = r.Department is null ? null : new GetDepartmentDto { Id = r.Department.Id, nameEn = r.Department.nameEn, nameAr = r.Department.nameAr },
+            OriginDepartmentId = r.OriginDepartmentId,
+            OriginDepartment = r.OriginDepartment is null ? null : new GetDepartmentDto { Id = r.OriginDepartment.Id, nameEn = r.OriginDepartment.nameEn, nameAr = r.OriginDepartment.nameAr },
+            AssignedToId = r.AssignedToId,
+            AssignedTo = r.AssignedTo is null ? null : new GetEngineerDto { Id = r.AssignedTo.Id, nameEn = r.AssignedTo.nameEn, nameAr = r.AssignedTo.nameAr },
             Notes = r.Notes,
             StatusId = r.StatusId,
             Status = MapStatus(r.Status),

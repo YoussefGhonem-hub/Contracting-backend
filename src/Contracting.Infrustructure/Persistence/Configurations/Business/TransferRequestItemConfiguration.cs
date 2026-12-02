@@ -14,6 +14,15 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
             builder.Property(i => i.Unit).HasMaxLength(100);
             builder.Property(i => i.Quantity).HasColumnType("decimal(18,4)");
             builder.Property(i => i.ReceivedQuantity).HasColumnType("decimal(18,4)");
+
+            // Review columns. ApprovedQuantity mirrors Quantity's precision exactly, or a cut
+            // quantity would be silently truncated.
+            builder.Property(i => i.ApprovedQuantity).HasColumnType("decimal(18,4)");
+            builder.Property(i => i.ExclusionReason).HasMaxLength(500);
+            builder.HasOne(i => i.AdjustedBy)
+                   .WithMany()
+                   .HasForeignKey(i => i.AdjustedById)
+                   .OnDelete(DeleteBehavior.NoAction);
             builder.Property(i => i.Notes).HasMaxLength(1000);
         }
     }

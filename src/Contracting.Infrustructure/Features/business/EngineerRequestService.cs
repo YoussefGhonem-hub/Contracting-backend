@@ -1776,7 +1776,31 @@ public class EngineerRequestService : IEngineerRequestService
         // The request moved department, so whoever it was assigned to in the previous stage is no
         // longer the right owner. Clearing it puts it in the new department's queue unassigned.
         if (transition.ToDepartmentId != transition.FromDepartmentId)
+        {
             request.assignToId = null;
+        }
+        else if (!request.assignToId.HasValue || request.assignToId.Value == Guid.Empty)
+        {
+            // A department with no team lead has nobody to distribute work, so its stage shows to
+            // every member. Whoever acts first takes it — the same claim-by-acting rule the
+            // non-workflow path has always applied, so a lead-less department is not a dead end.
+            // Only when the request stays in this department: if it has just moved on, the next
+            // department's queue must stay unassigned.
+            var stageDepartmentId = transition.ToDepartmentId ?? transition.FromDepartmentId;
+            if (stageDepartmentId.HasValue
+                && !await DepartmentHasTeamLeadAsync(stageDepartmentId.Value))
+            {
+                request.assignToId = currentEngineerId;
+
+                await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
+                {
+                    EngineerRequestId = request.Id,
+                    EngineerId        = currentEngineerId,
+                    StatusId          = request.StatusId,
+                    ActionType        = EngineerRequestActionType.Assigned.ToString()
+                });
+            }
+        }
 
         // Any item adjustments made in a review stage are now settled — record who they belong to.
         await _db.SaveChangesAsync();
@@ -3176,7 +3200,27 @@ public class EngineerRequestService : IEngineerRequestService
         var hasNotifyDepts = engineerDeptIds.Any() && await _db.Departmentes
             .AnyAsync(d => engineerDeptIds.Contains(d.Id) && d.NotifyOnTransferComplete, cancellationToken);
 
-        if (!isTransferAdmin && !isSiteEngineer && !hasNotifyDepts)
+        // Is a transfer request sitting at a workflow stage in one of this engineer's departments?
+        //
+        // The rule below predates configurable workflows, and rests on the premise that an office
+        // engineer or team lead "has no role in the approval flow" — which stops being true the
+        // moment a workflow routes a transfer to their department for them to approve. Such a
+        // request is in New, so the Completed-only rule hid the very request they are supposed to
+        // action, and the gate right here returned an empty list before the query even ran.
+        //
+        // Deliberately narrow: only a transfer actually **at a stage** (CurrentStageId set) in a
+        // department the caller belongs to. DepartmentId was backfilled from the requester on every
+        // pre-workflow row, so matching on department alone would widen visibility for all the old
+        // data as well.
+        var hasWorkflowStageHere = engineerDeptIds.Any() && await _db.TransferRequests
+            .AsNoTracking()
+            .AnyAsync(r => !r.IsDeleted
+                        && r.CurrentStageId != null
+                        && r.DepartmentId.HasValue
+                        && engineerDeptIds.Contains(r.DepartmentId.Value),
+                      cancellationToken);
+
+        if (!isTransferAdmin && !isSiteEngineer && !hasNotifyDepts && !hasWorkflowStageHere)
             return new List<GetUnifiedRequestDto>();
 
         // Resolve the engineer's branch IDs so we can gate cross-department visibility
@@ -3194,6 +3238,8 @@ public class EngineerRequestService : IEngineerRequestService
             .Include(r => r.DestinationProject)
             .Include(r => r.RequestedBy)
                 .ThenInclude(e => e!.Department)
+            .Include(r => r.Department)
+            .Include(r => r.AssignedTo)
             .Include(r => r.Status)
             .Include(r => r.Items)
             .Include(r => r.Attachments)
@@ -3213,8 +3259,12 @@ public class EngineerRequestService : IEngineerRequestService
                 //   1. Their own requests (any status — they submitted it)
                 //   2. Completed transfers from their branch (NOT New/InProgress — the dept is
                 //      only meant to learn about a transfer after it reaches its destination)
+                //   3. Anything parked at a workflow stage in one of their departments — that is
+                //      work waiting on them, so status must not hide it.
                 query = query.Where(r =>
                     r.RequestedById == engineer.Id
+                    || (r.CurrentStageId != null && r.DepartmentId.HasValue
+                        && engineerDeptIds.Contains(r.DepartmentId.Value))
                     || (r.StatusId == ts.Completed && (
                         (r.SourceProject != null && r.SourceProject.BranchId.HasValue && engineerBranchIds.Contains(r.SourceProject.BranchId.Value))
                         || (r.DestinationProject != null && r.DestinationProject.BranchId.HasValue && engineerBranchIds.Contains(r.DestinationProject.BranchId.Value))
@@ -3223,23 +3273,33 @@ public class EngineerRequestService : IEngineerRequestService
             else
                 query = query.Where(r =>
                     r.RequestedById == engineer.Id
+                    || (r.CurrentStageId != null && r.DepartmentId.HasValue
+                        && engineerDeptIds.Contains(r.DepartmentId.Value))
                     || (r.DestinationProjectId.HasValue
                         && engineerProjectIds.Contains(r.DestinationProjectId.Value)));
         }
 
-        // Office Engineers and Team Leads: explicit safety guard (the visibility condition above
-        // already restricts them to Completed, but this makes the intent unambiguous).
+        // Office Engineers and Team Leads: restricted to Completed transfers, because they play no
+        // part in the ordinary transfer flow — except where a workflow has explicitly routed one to
+        // their department, which is precisely a request they are being asked to act on.
         if (isOfficeOrTeamLead)
-            query = query.Where(r => r.StatusId == ts.Completed);
+            query = query.Where(r =>
+                r.StatusId == ts.Completed
+                || (r.CurrentStageId != null && r.DepartmentId.HasValue
+                    && engineerDeptIds.Contains(r.DepartmentId.Value)));
 
         if (filter.ProjectId.HasValue && filter.ProjectId.Value != Guid.Empty)
             query = query.Where(r => r.SourceProjectId == filter.ProjectId.Value || r.DestinationProjectId == filter.ProjectId.Value);
 
-        // AssignToId for transfers: TransferRequest has no AssignedToId, so filter by RequestedById.
+        // Transfer requests now carry a real assignee, so "assigned to this engineer" has an actual
+        // answer. Kept as a superset of the old behaviour (which could only match the requester),
+        // so nothing that was listed before disappears.
         if (filter.AssignToId.HasValue && filter.AssignToId.Value != Guid.Empty)
-            query = query.Where(r => r.RequestedById == filter.AssignToId.Value);
+            query = query.Where(r => r.AssignedToId == filter.AssignToId.Value
+                                  || r.RequestedById == filter.AssignToId.Value);
 
-        // BranchId for transfers: TransferRequest has no DepartmentId, so filter via source/destination project's branch.
+        // BranchId for transfers: resolved through the source/destination project, since a transfer
+        // is about moving material between projects rather than belonging to one branch's department.
         if (filter.BranchId.HasValue && filter.BranchId.Value != Guid.Empty)
             query = query.Where(r =>
                 (r.SourceProject != null && r.SourceProject.BranchId == filter.BranchId.Value)
@@ -3273,17 +3333,41 @@ public class EngineerRequestService : IEngineerRequestService
                 nameEn = r.RequestedBy.nameEn, 
                 nameAr = r.RequestedBy.nameAr 
             },
-            DepartmentId = r.RequestedBy?.DepartmentId,
-            Department = r.RequestedBy?.Department == null ? null : new GetDepartmentDto
-            {
-                Id = r.RequestedBy.Department.Id,
-                nameEn = r.RequestedBy.Department.nameEn,
-                nameAr = r.RequestedBy.Department.nameAr,
-                RequiresGoodsReceipt = r.RequestedBy.Department.RequiresGoodsReceipt,
-                hasSpecialFields = r.RequestedBy.Department.hasSpecialFields,
-                NotifyOnTransferComplete = r.RequestedBy.Department.NotifyOnTransferComplete
-            },
+            // The department that holds the request right now — the current stage's while a
+            // workflow is running. This used to report the *requester's* department instead, so a
+            // transfer routed to another department still appeared under the one it came from, and
+            // any grouping by department put it in the wrong place. Falls back to the requester's
+            // department for rows that have none of their own.
+            DepartmentId = r.DepartmentId ?? r.RequestedBy?.DepartmentId,
+            Department = r.Department != null
+                ? new GetDepartmentDto
+                {
+                    Id = r.Department.Id,
+                    nameEn = r.Department.nameEn,
+                    nameAr = r.Department.nameAr,
+                    RequiresGoodsReceipt = r.Department.RequiresGoodsReceipt,
+                    hasSpecialFields = r.Department.hasSpecialFields,
+                    NotifyOnTransferComplete = r.Department.NotifyOnTransferComplete
+                }
+                : r.RequestedBy?.Department == null ? null : new GetDepartmentDto
+                {
+                    Id = r.RequestedBy.Department.Id,
+                    nameEn = r.RequestedBy.Department.nameEn,
+                    nameAr = r.RequestedBy.Department.nameAr,
+                    RequiresGoodsReceipt = r.RequestedBy.Department.RequiresGoodsReceipt,
+                    hasSpecialFields = r.RequestedBy.Department.hasSpecialFields,
+                    NotifyOnTransferComplete = r.RequestedBy.Department.NotifyOnTransferComplete
+                },
             NeedsAcknowledgment = r.NeedsAcknowledgment,
+            // Transfer requests carry a real assignee now, so the feed can report it like the other
+            // types instead of leaving "assigned to me" permanently false for them.
+            AssignedToId = r.AssignedToId,
+            AssignedTo = r.AssignedTo == null ? null : new GetEngineerDto
+            {
+                Id = r.AssignedTo.Id,
+                nameEn = r.AssignedTo.nameEn,
+                nameAr = r.AssignedTo.nameAr
+            },
             StatusId = r.StatusId,
             Status = r.Status == null ? null : new GetDropDownStatusDto { Id = r.Status.Id, nameEn = r.Status.nameEn, nameAr = r.Status.nameAr, Code = r.Status.Code, Kind = r.Status.Kind, orderNumber = r.Status.orderNumber, iconName = r.Status.iconName },
             Notes = r.Notes,
@@ -3893,9 +3977,15 @@ public class EngineerRequestService : IEngineerRequestService
     {
         var teamleadRoleName = RoleNames.Teamleadengineer;
 
-        // Check via EngineerDepartments (multi-department role assignment)
+        // Check via EngineerDepartments (multi-department role assignment).
+        // A soft-deleted engineer cannot sign in, so counting one as the lead leaves the department
+        // looking led while nobody can act: every member is told only the team lead may act, and
+        // the "lead" no longer exists. The soft-delete filter already excludes them from
+        // _db.Engineers below; EngineerDepartments rows outlive their engineer's deletion, so this
+        // side has to say so explicitly.
         var hasViaDepRole = await _db.EngineerDepartments
             .AnyAsync(ed => ed.DepartmentId == departmentId
+                         && ed.Engineer != null && !ed.Engineer.IsDeleted
                          && ed.Role != null && ed.Role.Name == teamleadRoleName);
 
         if (hasViaDepRole) return true;

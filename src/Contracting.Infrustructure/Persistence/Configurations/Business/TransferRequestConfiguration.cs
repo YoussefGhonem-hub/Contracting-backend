@@ -34,6 +34,14 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
                    .HasForeignKey(r => r.RequestedById)
                    .OnDelete(DeleteBehavior.Restrict);
 
+            // The engineer the request is assigned to — the same relationship the other request
+            // types already have. Restrict, like RequestedBy, so an engineer who still holds work
+            // cannot be hard-deleted out from under it.
+            builder.HasOne(r => r.AssignedTo)
+                   .WithMany()
+                   .HasForeignKey(r => r.AssignedToId)
+                   .OnDelete(DeleteBehavior.Restrict);
+
             builder.Property(r => r.NeedsAcknowledgment).HasDefaultValue(false);
         }
     }

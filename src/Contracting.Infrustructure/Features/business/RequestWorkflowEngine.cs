@@ -85,7 +85,8 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             return Error.Validation("Workflow.AlreadyTerminal",
                 "This request has been rejected or cancelled and accepts no further action.");
 
-        var authorized = await IsAuthorizedForStageAsync(current, cancellationToken);
+        var authorized = await IsAuthorizedForStageAsync(
+            current, request.WorkflowAssignedToId, cancellationToken);
         if (authorized.IsError) return authorized.Errors;
 
         if (WorkflowActions.Is(actionType, WorkflowActions.Approve))
@@ -447,7 +448,8 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             return state2;
         }
 
-        var authorized = await IsAuthorizedForStageAsync(current, cancellationToken);
+        var authorized = await IsAuthorizedForStageAsync(
+            current, request.WorkflowAssignedToId, cancellationToken);
         if (authorized.IsError)
         {
             state2.BlockedReason = authorized.FirstError.Description;
@@ -485,7 +487,8 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             return Error.Validation("Workflow.StageCannotAdjustItems",
                 "The stage this request is currently at does not allow adjusting line items.");
 
-        var authorized = await IsAuthorizedForStageAsync(stage, cancellationToken);
+        var authorized = await IsAuthorizedForStageAsync(
+            stage, request.WorkflowAssignedToId, cancellationToken);
         if (authorized.IsError) return authorized.Errors;
 
         return stage;
@@ -495,11 +498,22 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
 
     /// <summary>
     /// Who may act on a stage, using the same rules the rest of the system already applies to a
-    /// request's department: the department's team lead, or — when the department has no team
-    /// lead — any of its engineers. Admins may always act.
+    /// request's department:
+    ///
+    /// <list type="bullet">
+    /// <item>an admin, always;</item>
+    /// <item>the stage department's team lead;</item>
+    /// <item>the engineer the request is <b>assigned to</b>, so a team lead who is not the one
+    ///       reviewing can delegate the stage to one of their own engineers;</item>
+    /// <item>any engineer in the department when it has no team lead.</item>
+    /// </list>
+    ///
+    /// <paramref name="assignedToId"/> is the request's current assignee. An assignee who has
+    /// since left the department does not inherit the stage — the membership check still applies.
     /// </summary>
     private async Task<ErrorOr<Success>> IsAuthorizedForStageAsync(
         RequestWorkflowStage stage,
+        Guid? assignedToId,
         CancellationToken cancellationToken)
     {
         var roles = CurrentUser.Roles;
@@ -519,38 +533,82 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             return Error.Unauthorized("Workflow.Unauthorized",
                 "Your account is not linked to an engineer record.");
 
-        var isTeamLead = await _db.EngineerDepartments.AsNoTracking()
-            .AnyAsync(ed => ed.EngineerId == engineerId
-                         && ed.DepartmentId == stage.DepartmentId
-                         && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
-                      cancellationToken);
+        if (await IsTeamLeadOfAsync(engineerId, stage.DepartmentId, cancellationToken))
+            return Result.Success;
 
-        if (isTeamLead) return Result.Success;
-
-        var isMember = await _db.EngineerDepartments.AsNoTracking()
-                .AnyAsync(ed => ed.EngineerId == engineerId && ed.DepartmentId == stage.DepartmentId, cancellationToken)
-            || await _db.Engineers.AsNoTracking()
-                .AnyAsync(e => e.Id == engineerId && e.DepartmentId == stage.DepartmentId, cancellationToken);
+        var isMember = await IsMemberOfAsync(engineerId, stage.DepartmentId, cancellationToken);
 
         if (!isMember)
-            return Error.Unauthorized("Workflow.Unauthorized",
+            return Error.Forbidden("Workflow.Unauthorized",
                 "This request is waiting on another department.");
 
-        // Member of the stage's department. If the department has a team lead, approving is
-        // theirs; otherwise any member may act, which is how the rest of the system already
-        // handles a department with no lead.
+        // The team lead delegated this request to this engineer, so the stage is theirs to review:
+        // adjust quantities, approve, return, reject or ask the requester for more.
+        if (assignedToId.HasValue && assignedToId.Value == engineerId)
+            return Result.Success;
+
+        // A plain member of the stage's department. If the department has a team lead, the stage is
+        // theirs until they assign it to someone; otherwise any member may act — a department with
+        // no lead must not be a dead end, which is how the rest of the system has always treated
+        // one.
         var departmentHasTeamLead = await DepartmentHasTeamLeadAsync(stage.DepartmentId, cancellationToken);
         if (departmentHasTeamLead)
-            return Error.Unauthorized("Workflow.TeamLeadOnly",
-                "Only the team lead of this department can action this stage.");
+            return Error.Forbidden("Workflow.TeamLeadOnly",
+                "Only the team lead of this department, or the engineer they assign it to, can action this stage.");
 
         return Result.Success;
     }
 
-    private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Is this engineer the team lead of this department?
+    ///
+    /// Two sources, deliberately the same two <see cref="DepartmentHasTeamLeadAsync"/> uses:
+    /// the EngineerDepartments role, and — for engineers that predate that table — the legacy
+    /// department column combined with the identity-level Team Lead role.
+    ///
+    /// The pair has to stay in step. When "does this department have a lead?" counted the legacy
+    /// shape but "is this person its lead?" did not, a department could be judged to have a lead
+    /// that nobody satisfied: every member was told only the team lead may act, and the supposed
+    /// lead was not recognised as one. Nobody could action the stage at all.
+    /// </summary>
+    private async Task<bool> IsTeamLeadOfAsync(Guid engineerId, Guid departmentId, CancellationToken cancellationToken)
     {
         var viaDeptRole = await _db.EngineerDepartments.AsNoTracking()
+            .AnyAsync(ed => ed.EngineerId == engineerId
+                         && ed.DepartmentId == departmentId
+                         && ed.Engineer != null && !ed.Engineer.IsDeleted
+                         && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
+                      cancellationToken);
+        if (viaDeptRole) return true;
+
+        return await (from eng in _db.Engineers
+                      join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                      join role in _db.Roles on userRole.RoleId equals role.Id
+                      where eng.Id == engineerId
+                            && eng.DepartmentId == departmentId
+                            && role.Name == RoleNames.Teamleadengineer
+                      select eng.Id).AnyAsync(cancellationToken);
+    }
+
+    private async Task<bool> IsMemberOfAsync(Guid engineerId, Guid departmentId, CancellationToken cancellationToken)
+        => await _db.EngineerDepartments.AsNoTracking()
+               .AnyAsync(ed => ed.EngineerId == engineerId && ed.DepartmentId == departmentId, cancellationToken)
+        || await _db.Engineers.AsNoTracking()
+               .AnyAsync(e => e.Id == engineerId && e.DepartmentId == departmentId, cancellationToken);
+
+    /// <summary>
+    /// Does this department have a team lead who could actually act? Mirrors
+    /// <see cref="IsTeamLeadOfAsync"/> exactly — see the note there for why that matters.
+    /// </summary>
+    private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId, CancellationToken cancellationToken)
+    {
+        // A soft-deleted engineer cannot sign in, so counting one as the department's lead makes
+        // the department look led while nobody can actually act on its stage. The soft-delete
+        // filter already excludes them from _db.Engineers below; EngineerDepartments rows survive
+        // their engineer's deletion, so that side has to say so explicitly.
+        var viaDeptRole = await _db.EngineerDepartments.AsNoTracking()
             .AnyAsync(ed => ed.DepartmentId == departmentId
+                         && ed.Engineer != null && !ed.Engineer.IsDeleted
                          && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
                       cancellationToken);
         if (viaDeptRole) return true;

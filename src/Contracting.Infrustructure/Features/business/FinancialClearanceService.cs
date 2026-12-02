@@ -5,6 +5,7 @@ using Contracting.Infrustructure.Inteface.business;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.BusinessDtos.EngineerRequestNotesDtos;
 using Contracting.Shared.BusinessDtos.FinancialClearanceDto;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Shared.Common;
 using Contracting.Shared.Constants;
 using Contracting.Shared.CurrentUser;
@@ -197,8 +198,22 @@ namespace Contracting.Infrustructure.Features.business
 
             bool wasInMissingInfo = clearance.StatusId == s.MissingInformation;
 
+            // A clearance running a configured workflow resumes at the stage that asked for the
+            // information, taking that stage's own status — not the generic "In Progress" the
+            // non-workflow path uses, which would skip past the reviewer who raised the question.
+            // Returns null for anything not inside a workflow, so the old path is untouched.
+            var isWorkflowDriven = clearance.CurrentStageId.HasValue;
+            Guid? resumedStatusId = null;
+            if (wasInMissingInfo && isWorkflowDriven)
+                resumedStatusId = await _workflow.ResumeAfterInfoProvidedAsync(clearance);
+
             var finalEmployeeName = dto.EmployeeName ?? clearance.EmployeeName;
-            var finalDepartmentId = dto.DepartmentId.HasValue ? (dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId) : clearance.DepartmentId;
+            // While a workflow holds the request, the department is the stage's and the edit must
+            // not move it — otherwise answering a question drags the clearance out of the
+            // department that is reviewing it.
+            var finalDepartmentId = isWorkflowDriven
+                ? clearance.DepartmentId
+                : dto.DepartmentId.HasValue ? (dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId) : clearance.DepartmentId;
             var finalProjectId    = dto.ProjectId.HasValue    ? (dto.ProjectId == Guid.Empty ? null : dto.ProjectId)       : clearance.ProjectId;
             var finalRequestDate  = dto.RequestDate ?? clearance.RequestDate;
             var finalNotes        = dto.Notes ?? clearance.Notes;
@@ -252,7 +267,8 @@ namespace Contracting.Infrustructure.Features.business
                         .SetProperty(c => c.AdvanceAmount, finalAdvance)
                         .SetProperty(c => c.SpentAmount,   finalSpent)
                         .SetProperty(c => c.RemainingAmount, finalRemaining)
-                        .SetProperty(c => c.StatusId,      wasInMissingInfo ? s.InProgress : clearance.StatusId));
+                        .SetProperty(c => c.StatusId,
+                            wasInMissingInfo ? (resumedStatusId ?? s.InProgress) : clearance.StatusId));
             }
 
             if (dto.Items != null)
@@ -298,20 +314,105 @@ namespace Contracting.Infrustructure.Features.business
             {
                 var engineer = await _db.Engineers.AsNoTracking()
                     .FirstOrDefaultAsync(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty));
-                _db.FinancialClearanceActivities.Add(new FinancialClearanceActivity
+
+                if (resumedStatusId.HasValue)
                 {
-                    FinancialClearanceId = dto.Id,
-                    EngineerId           = engineer?.Id,
-                    FromStatusId         = s.MissingInformation,
-                    ToStatusId           = s.InProgress,
-                    ActionType           = "Resubmit"
-                });
+                    // Inside a workflow: log it as the answer to a stage's question, carrying the
+                    // stage on both sides because the request resumes exactly where it paused.
+                    _db.FinancialClearanceActivities.Add(new FinancialClearanceActivity
+                    {
+                        FinancialClearanceId = dto.Id,
+                        EngineerId           = engineer?.Id,
+                        FromStatusId         = s.MissingInformation,
+                        ToStatusId           = resumedStatusId.Value,
+                        FromStageId          = clearance.CurrentStageId,
+                        ToStageId            = clearance.CurrentStageId,
+                        ActionType           = WorkflowActivityTypes.InfoProvided,
+                        Comments             = "The requester supplied the missing information."
+                    });
+                }
+                else
+                {
+                    _db.FinancialClearanceActivities.Add(new FinancialClearanceActivity
+                    {
+                        FinancialClearanceId = dto.Id,
+                        EngineerId           = engineer?.Id,
+                        FromStatusId         = s.MissingInformation,
+                        ToStatusId           = s.InProgress,
+                        ActionType           = "Resubmit"
+                    });
+                }
             }
 
             if (dto.Items != null || (dto.Attachments != null && dto.Attachments.Any()) || wasInMissingInfo)
                 await _db.SaveChangesAsync();
 
+            // Tell the stage that asked the question that the answer has arrived. Only for
+            // workflow-driven clearances, so the existing non-workflow resubmit is unchanged.
+            if (resumedStatusId.HasValue && clearance.DepartmentId.HasValue)
+                await NotifyStageOfResumedClearanceAsync(
+                    clearance.DepartmentId.Value, dto.Id, clearance.ClearanceNumber);
+
             return await GetByIdAsync(dto.Id);
+        }
+
+        /// <summary>
+        /// Tells the department reviewing a workflow stage that the requester has answered: its
+        /// team lead, or every member when it has no lead. Deliberately a separate method from the
+        /// creation notification above rather than a refactor of it, so the long-standing creation
+        /// path is left exactly as it was.
+        /// </summary>
+        private async Task NotifyStageOfResumedClearanceAsync(
+            Guid departmentId, Guid clearanceId, string? clearanceNumber)
+        {
+            const string title = "Missing information provided";
+            var body = $"The requester has updated financial clearance {clearanceNumber}. It is back with you for review.";
+
+            try
+            {
+                var teamLeadUserId = await _db.EngineerDepartments
+                    .Where(ed => ed.DepartmentId == departmentId
+                              && ed.Engineer != null && !ed.Engineer.IsDeleted
+                              && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
+                    .Select(ed => ed.Engineer!.ApplicationUserId)
+                    .FirstOrDefaultAsync();
+
+                if (teamLeadUserId == Guid.Empty)
+                {
+                    teamLeadUserId = await (from eng in _db.Engineers
+                                            join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                                            join role in _db.Roles on userRole.RoleId equals role.Id
+                                            where eng.DepartmentId == departmentId
+                                                  && role.Name == RoleNames.Teamleadengineer
+                                            select eng.ApplicationUserId)
+                                       .FirstOrDefaultAsync();
+                }
+
+                if (teamLeadUserId != Guid.Empty)
+                {
+                    await _notificationService.SendNotificationToUserAsync(
+                        teamLeadUserId, title, body, clearanceId, departmentId);
+                    return;
+                }
+
+                var joinIds = await _db.EngineerDepartments
+                    .Where(ed => ed.DepartmentId == departmentId && !ed.Engineer!.IsDeleted)
+                    .Select(ed => ed.Engineer!.ApplicationUserId).ToListAsync();
+                var legacyIds = await _db.Engineers
+                    .Where(e => e.DepartmentId == departmentId && !e.IsDeleted)
+                    .Select(e => e.ApplicationUserId).ToListAsync();
+
+                foreach (var uid in joinIds.Union(legacyIds).Where(u => u != Guid.Empty).Distinct())
+                    await _notificationService.SendNotificationToUserAsync(
+                        uid, title, body, clearanceId, departmentId);
+            }
+            catch (Exception ex)
+            {
+                // A failed push must never undo an update that is already committed.
+                _logger.LogError(ex,
+                    "FinancialClearance {ClearanceId}: failed to notify the stage of a resumed request.",
+                    clearanceId);
+            }
         }
 
         public async Task<ErrorOr<GenericResponse>> DeleteAsync(Guid id)
@@ -360,12 +461,189 @@ namespace Contracting.Infrustructure.Features.business
             return MapToDto(clearance);
         }
 
+        /// <summary>
+        /// Where this clearance sits in its workflow, and what the caller may do about it — the
+        /// same contract as the engineer-request endpoint of the same name, so one client screen
+        /// serves both. <c>hasWorkflow = false</c> means no workflow is configured for this
+        /// request type, and the client keeps its existing status-based UI.
+        /// </summary>
+        public async Task<ErrorOr<RequestWorkflowStateDto>> GetWorkflowStateAsync(
+            Guid id, CancellationToken cancellationToken = default)
+        {
+            var query = _db.FinancialClearances
+                .Include(c => c.Activities).ThenInclude(a => a.Engineer)
+                .Where(c => c.Id == id && !c.IsDeleted)
+                .AsSplitQuery();
+
+            query = await ApplyFinancialClearanceVisibilityAsync(query);
+            var clearance = await query.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+
+            if (clearance is null)
+                return Error.NotFound("FinancialClearance.NotFound", "Financial clearance not found.");
+
+            var history = (clearance.Activities ?? new List<FinancialClearanceActivity>())
+                .Select(a => new WorkflowStagePass(
+                    a.FromStageId,
+                    a.ToStageId,
+                    a.ActionType,
+                    a.EngineerId,
+                    a.Engineer == null ? null : $"{a.Engineer.nameEn} / {a.Engineer.nameAr}",
+                    a.CreatedDate,
+                    a.Comments));
+
+            return await _workflow.GetStateAsync(clearance, history, cancellationToken);
+        }
+
+        // ---------------- COST CONTROL / FINANCE LINE REVIEW ----------------
+
+        /// <summary>
+        /// What the review screen needs per claimed line, and the current review state. Read-only,
+        /// so it is scoped by the ordinary visibility rules rather than by who may adjust — the
+        /// same way the engineer-request review context behaves.
+        /// </summary>
+        public async Task<ErrorOr<LineItemReviewSummaryDto>> GetLineItemReviewContextAsync(
+            Guid id, CancellationToken cancellationToken = default)
+        {
+            var query = _db.FinancialClearances
+                .Include(c => c.Items).ThenInclude(i => i.AdjustedBy)
+                .Where(c => c.Id == id && !c.IsDeleted)
+                .AsSplitQuery();
+
+            query = await ApplyFinancialClearanceVisibilityAsync(query);
+            var clearance = await query.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+
+            if (clearance is null)
+                return Error.NotFound("FinancialClearance.NotFound", "Financial clearance not found.");
+
+            return BuildLineReviewSummary(clearance.Items);
+        }
+
+        /// <summary>
+        /// Applies a reviewer's decisions: cut a claimed value, or strike a line off with a reason.
+        /// The claimed value is never overwritten and no row is ever deleted, so the original claim
+        /// stays auditable and the requester can see exactly what was cut and why.
+        /// </summary>
+        public async Task<ErrorOr<LineItemReviewSummaryDto>> ReviewLineItemsAsync(
+            Guid id, ReviewLineItemsDto dto, CancellationToken cancellationToken = default)
+        {
+            var clearance = await _db.FinancialClearances
+                .Include(c => c.Items)
+                .FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted, cancellationToken);
+
+            if (clearance is null)
+                return Error.NotFound("FinancialClearance.NotFound", "Financial clearance not found.");
+
+            var stage = await _workflow.EnsureCanAdjustItemsAsync(clearance, cancellationToken);
+            if (stage.IsError) return stage.Errors;
+
+            if (dto.Items is null || dto.Items.Count == 0)
+                return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
+
+            var engineerId = await _db.Engineers
+                .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
+                .Select(e => (Guid?)e.Id)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            var now = DateTimeHelper.Now;
+            var unresolved = new List<Guid>();
+            var adjusted = 0;
+
+            foreach (var decision in dto.Items)
+            {
+                if (decision.IsExcluded && string.IsNullOrWhiteSpace(decision.ExclusionReason))
+                    return Error.Validation("Review.ReasonRequired",
+                        "A reason is required for every item being excluded.");
+
+                var item = clearance.Items?.FirstOrDefault(i => i.Id == decision.ItemId);
+                if (item is null) { unresolved.Add(decision.ItemId); continue; }
+
+                if (decision.ApprovedAmount.HasValue)
+                {
+                    if (decision.ApprovedAmount.Value < 0)
+                        return Error.Validation("Review.NegativeAmount",
+                            "An approved value cannot be negative.");
+
+                    // A review exists to cut a claim down to what is approved, not to inflate it.
+                    if (decision.ApprovedAmount.Value > item.Value)
+                        return Error.Validation("Review.AboveRequested",
+                            $"Approved value ({decision.ApprovedAmount}) cannot exceed the claimed value ({item.Value}).");
+
+                    item.ApprovedValue = decision.ApprovedAmount.Value;
+                }
+
+                item.IsExcluded = decision.IsExcluded;
+                item.ExclusionReason = decision.IsExcluded ? decision.ExclusionReason : null;
+                item.AdjustedById = engineerId;
+                item.AdjustedAt = now;
+                adjusted++;
+            }
+
+            if (unresolved.Count > 0)
+                return Error.NotFound("Review.ItemNotFound",
+                    $"Item(s) {string.Join(", ", unresolved)} are not on this clearance.");
+
+            var excludedCount = dto.Items.Count(i => i.IsExcluded);
+            await _db.FinancialClearanceActivities.AddAsync(new FinancialClearanceActivity
+            {
+                FinancialClearanceId = clearance.Id,
+                EngineerId           = engineerId,
+                FromStatusId         = clearance.StatusId,
+                ToStatusId           = clearance.StatusId ?? Guid.Empty,
+                FromStageId          = stage.Value.Id,
+                ToStageId            = stage.Value.Id,
+                ActionType           = WorkflowActivityTypes.ItemsAdjusted,
+                Comments             = string.IsNullOrWhiteSpace(dto.Comments)
+                    ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
+                    : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+            }, cancellationToken);
+
+            await _db.SaveChangesAsync(cancellationToken);
+
+            return await GetLineItemReviewContextAsync(id, cancellationToken);
+        }
+
+        private static LineItemReviewSummaryDto BuildLineReviewSummary(
+            ICollection<FinancialClearanceItem>? items)
+        {
+            var rows = (items ?? new List<FinancialClearanceItem>())
+                .Select(i => new LineItemReviewContextDto
+                {
+                    ItemId          = i.Id,
+                    AmountKind      = "Value",
+                    Code            = i.Code,
+                    Name            = i.ItemName,
+                    Notes           = i.Description,
+                    RequestedAmount = i.Value,
+                    ApprovedAmount  = i.ApprovedValue,
+                    IsExcluded      = i.IsExcluded,
+                    ExclusionReason = i.ExclusionReason,
+                    AdjustedByName  = i.AdjustedBy == null
+                        ? null : $"{i.AdjustedBy.nameEn} / {i.AdjustedBy.nameAr}",
+                    AdjustedAt      = i.AdjustedAt,
+                    EffectiveAmount = i.EffectiveValue
+                })
+                .ToList();
+
+            return new LineItemReviewSummaryDto
+            {
+                ItemCount      = rows.Count,
+                AdjustedCount  = rows.Count(r => r.ApprovedAmount.HasValue || r.IsExcluded),
+                ExcludedCount  = rows.Count(r => r.IsExcluded),
+                RequestedTotal = rows.Sum(r => r.RequestedAmount),
+                EffectiveTotal = rows.Sum(r => r.EffectiveAmount),
+                Items          = rows
+            };
+        }
+
         private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId)
         {
             var teamleadRoleName = Contracting.Shared.Constants.RoleNames.Teamleadengineer;
 
+            // A soft-deleted engineer cannot sign in, so one must not count as the department's
+            // lead: the department would look led while nobody could act on its requests.
             var hasViaDepRole = await _db.EngineerDepartments
                 .AnyAsync(ed => ed.DepartmentId == departmentId
+                             && ed.Engineer != null && !ed.Engineer.IsDeleted
                              && ed.Role != null && ed.Role.Name == teamleadRoleName);
             if (hasViaDepRole) return true;
 
@@ -750,7 +1028,12 @@ namespace Contracting.Infrustructure.Features.business
 
             await NotifyOnTakeActionAsync(clearance, actionLower, newlyAssignedEngineer);
 
-            return await GetByIdAsync(clearance.Id);
+            // Read back WITHOUT the visibility filter. The action has already been committed, and
+            // an approve moves the clearance to the next stage's department — which the person who
+            // just approved it is usually not in. Filtering here made a successful action answer
+            // "404 Financial clearance not found", so the client reported a failure for work that
+            // had in fact been done. Whoever was allowed to act is allowed to see the result.
+            return await GetByIdCoreAsync(clearance.Id, applyVisibility: false);
         }
 
         /// <summary>
@@ -775,7 +1058,21 @@ namespace Contracting.Infrustructure.Features.business
             // The clearance moved department, so the previous stage's assignee is no longer the
             // right owner — it lands in the new department's queue unassigned.
             if (transition.ToDepartmentId != transition.FromDepartmentId)
+            {
                 clearance.AssignedToId = null;
+            }
+            else if (!clearance.AssignedToId.HasValue || clearance.AssignedToId.Value == Guid.Empty)
+            {
+                // A department with no team lead has nobody to distribute work, so its stage shows
+                // to every member and whoever acts first takes it — the same claim-by-acting rule
+                // the non-workflow path applies, so a lead-less department is not a dead end.
+                var stageDepartmentId = transition.ToDepartmentId ?? transition.FromDepartmentId;
+                if (stageDepartmentId.HasValue && engineer is not null
+                    && !await DepartmentHasTeamLeadAsync(stageDepartmentId.Value))
+                {
+                    clearance.AssignedToId = engineer.Id;
+                }
+            }
 
             var activity = new FinancialClearanceActivity
             {
@@ -795,7 +1092,12 @@ namespace Contracting.Infrustructure.Features.business
 
             await NotifyOnTakeActionAsync(clearance, actionLower, null);
 
-            return await GetByIdAsync(clearance.Id);
+            // Read back WITHOUT the visibility filter. The action has already been committed, and
+            // an approve moves the clearance to the next stage's department — which the person who
+            // just approved it is usually not in. Filtering here made a successful action answer
+            // "404 Financial clearance not found", so the client reported a failure for work that
+            // had in fact been done. Whoever was allowed to act is allowed to see the result.
+            return await GetByIdCoreAsync(clearance.Id, applyVisibility: false);
         }
 
         // Every action here changes something a specific person is waiting on - the assignee,
@@ -968,17 +1270,55 @@ namespace Contracting.Infrustructure.Features.business
             var actingEngineer = await _db.Engineers.AsNoTracking()
                 .FirstOrDefaultAsync(e => e.ApplicationUserId == currentUserId);
 
-            if (clearance.AssignedToId is null || clearance.AssignedToId == Guid.Empty)
-                return Error.Validation("FinancialClearance.NotAssigned", "Only an already-assigned clearance can be reassigned.");
+            // A workflow stage advance deliberately clears the assignee, so a clearance arriving in
+            // a department is unassigned and the receiving lead has to hand it to someone. This
+            // therefore covers the first assignment as well as a later reassignment — refusing the
+            // unassigned case left workflow-driven clearances with no way to be distributed.
+            var isCurrentlyAssigned = clearance.AssignedToId.HasValue
+                                   && clearance.AssignedToId.Value != Guid.Empty;
 
             if (clearance.DepartmentId.HasValue && actingEngineer != null)
             {
                 var departmentId = clearance.DepartmentId.Value;
                 var isManager = await IsEngineerTeamLeadOfDepartmentAsync(actingEngineer.Id, departmentId);
-                var isCurrentAssignee = clearance.AssignedToId == actingEngineer.Id;
+                var isCurrentAssignee = isCurrentlyAssigned
+                                     && clearance.AssignedToId == actingEngineer.Id;
 
-                if (!isManager && !isCurrentAssignee)
-                    return Error.Unauthorized("FinancialClearance.Unauthorized", "Only the department team lead or the current assignee can reassign this clearance.");
+                if (await DepartmentHasTeamLeadAsync(departmentId))
+                {
+                    if (!isManager && !isCurrentAssignee)
+                        return Error.Forbidden("FinancialClearance.TeamLeadOnly",
+                            "Only the department team lead or the current assignee can reassign this clearance.");
+                }
+                else if (isCurrentlyAssigned)
+                {
+                    // No team lead: only the person holding it may hand it on.
+                    if (!isCurrentAssignee)
+                        return Error.Forbidden("FinancialClearance.AssigneeOnly",
+                            "This clearance is assigned to another engineer, and the department has no team lead who could reassign it.");
+                }
+                else
+                {
+                    // No team lead and unassigned: any member of the department may take it on.
+                    var isMember = await _db.EngineerDepartments
+                            .AnyAsync(ed => ed.EngineerId == actingEngineer.Id && ed.DepartmentId == departmentId)
+                        || await _db.Engineers
+                            .AnyAsync(e => e.Id == actingEngineer.Id && e.DepartmentId == departmentId);
+
+                    if (!isMember)
+                        return Error.Forbidden("FinancialClearance.NotInDepartment",
+                            "This clearance is with another department, so it cannot be assigned from here.");
+                }
+
+                // The assignee has to belong to the department that currently holds the clearance,
+                // or it disappears into a department that does not own it and nobody there can act.
+                var assigneeInDepartment = await _db.EngineerDepartments
+                        .AnyAsync(ed => ed.EngineerId == dto.AssignedToId && ed.DepartmentId == departmentId)
+                    || newAssignee.DepartmentId == departmentId;
+
+                if (!assigneeInDepartment)
+                    return Error.Validation("FinancialClearance.AssigneeNotInDepartment",
+                        $"{newAssignee.nameEn} is not a member of the department that holds this clearance.");
             }
 
             var userId = CurrentUser.Id;
@@ -1020,7 +1360,11 @@ namespace Contracting.Infrustructure.Features.business
                 _logger.LogError(ex, "FinancialClearance {ClearanceId} reassign: failed to send notification.", id);
             }
 
-            return await GetByIdAsync(clearance.Id);
+            // Read back WITHOUT the visibility filter: the change is already committed, and it can
+            // put the request out of the actor's own view (a stage advance moves it to the next
+            // department; assigning it to someone else hides it from a member of a lead-less
+            // department). Filtering here turned a successful action into "404 not found".
+            return await GetByIdCoreAsync(clearance.Id, applyVisibility: false);
         }
 
         private async Task<string> GenerateClearanceNumberAsync()

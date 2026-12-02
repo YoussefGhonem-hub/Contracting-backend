@@ -15,6 +15,15 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
             builder.Property(r => r.DailyRate).HasColumnType("decimal(18,2)");
             builder.Property(r => r.OvertimeHours).HasColumnType("decimal(18,2)");
             builder.Property(r => r.TotalAmount).HasColumnType("decimal(18,2)");
+
+            // Review columns. ApprovedAmount mirrors TotalAmount's precision exactly, or a cut
+            // amount would be silently truncated.
+            builder.Property(r => r.ApprovedAmount).HasColumnType("decimal(18,2)");
+            builder.Property(r => r.ExclusionReason).HasMaxLength(500);
+            builder.HasOne(r => r.AdjustedBy)
+                   .WithMany()
+                   .HasForeignKey(r => r.AdjustedById)
+                   .OnDelete(DeleteBehavior.NoAction);
             builder.Property(r => r.Notes).HasMaxLength(1000);
         }
     }

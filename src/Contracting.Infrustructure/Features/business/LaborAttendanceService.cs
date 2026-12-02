@@ -8,6 +8,7 @@ using Contracting.Infrustructure.Inteface.Helper;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.BusinessDtos.EngineerRequestNotesDtos;
 using Contracting.Shared.BusinessDtos.LaborAttendanceDto;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Shared.Common;
 using Contracting.Shared.CurrentUser;
 using Contracting.Shared.Dtos;
@@ -223,9 +224,22 @@ namespace Contracting.Infrustructure.Features.business
 
             bool wasInMissingInfo = request.StatusId == s.MissingInformation;
 
+            // A sheet running a configured workflow resumes at the stage that asked for the
+            // information, taking that stage's own status — not the generic "New" the non-workflow
+            // path uses, which would throw away its place in the workflow. Returns null for
+            // anything not inside a workflow, so the old path is untouched.
+            var isWorkflowDriven = request.CurrentStageId.HasValue;
+            Guid? resumedStatusId = null;
+            if (wasInMissingInfo && isWorkflowDriven)
+                resumedStatusId = await _workflow.ResumeAfterInfoProvidedAsync(request);
+
             // Compute final scalar values from the loaded (no-tracking) snapshot + DTO overrides.
             var finalProjectId    = dto.ProjectId.HasValue    ? (dto.ProjectId == Guid.Empty ? null : dto.ProjectId)       : request.ProjectId;
-            var finalDepartmentId = dto.DepartmentId.HasValue ? (dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId) : request.DepartmentId;
+            // While a workflow holds the sheet, the department is the stage's and the edit must not
+            // move it — otherwise answering a question drags it out of the reviewing department.
+            var finalDepartmentId = isWorkflowDriven
+                ? request.DepartmentId
+                : dto.DepartmentId.HasValue ? (dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId) : request.DepartmentId;
             var finalSiteName     = dto.SiteName     ?? request.SiteName;
             var finalDate         = dto.AttendanceDate ?? request.AttendanceDate;
             var finalNotes        = dto.Notes         ?? request.Notes;
@@ -247,7 +261,8 @@ namespace Contracting.Infrustructure.Features.business
                         .SetProperty(r => r.SiteName,       finalSiteName)
                         .SetProperty(r => r.AttendanceDate, finalDate)
                         .SetProperty(r => r.Notes,          finalNotes)
-                        .SetProperty(r => r.StatusId,       wasInMissingInfo ? s.New : request.StatusId));
+                        .SetProperty(r => r.StatusId,
+                            wasInMissingInfo ? (resumedStatusId ?? s.New) : request.StatusId));
             }
 
             if (dto.Records != null)
@@ -313,14 +328,34 @@ namespace Contracting.Infrustructure.Features.business
             {
                 var engineer = await _db.Engineers.AsNoTracking()
                     .FirstOrDefaultAsync(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty));
-                _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
+
+                if (resumedStatusId.HasValue)
                 {
-                    LaborAttendanceRequestId = dto.Id,
-                    EngineerId               = engineer?.Id,
-                    FromStatusId             = s.MissingInformation,
-                    ToStatusId               = s.New,
-                    ActionType               = "Resubmit"
-                });
+                    // Inside a workflow: log it as the answer to a stage's question, carrying the
+                    // stage on both sides because the sheet resumes exactly where it paused.
+                    _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
+                    {
+                        LaborAttendanceRequestId = dto.Id,
+                        EngineerId               = engineer?.Id,
+                        FromStatusId             = s.MissingInformation,
+                        ToStatusId               = resumedStatusId.Value,
+                        FromStageId              = request.CurrentStageId,
+                        ToStageId                = request.CurrentStageId,
+                        ActionType               = WorkflowActivityTypes.InfoProvided,
+                        Comments                 = "The requester supplied the missing information."
+                    });
+                }
+                else
+                {
+                    _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
+                    {
+                        LaborAttendanceRequestId = dto.Id,
+                        EngineerId               = engineer?.Id,
+                        FromStatusId             = s.MissingInformation,
+                        ToStatusId               = s.New,
+                        ActionType               = "Resubmit"
+                    });
+                }
             }
 
             // SaveChangesAsync persists: new records / attachments (Added) + resubmit activity (Added).
@@ -427,8 +462,11 @@ namespace Contracting.Infrustructure.Features.business
         {
             var teamleadRoleName = Contracting.Shared.Constants.RoleNames.Teamleadengineer;
 
+            // A soft-deleted engineer cannot sign in, so one must not count as the department's
+            // lead: the department would look led while nobody could act on its requests.
             var hasViaDepRole = await _db.EngineerDepartments
                 .AnyAsync(ed => ed.DepartmentId == departmentId
+                             && ed.Engineer != null && !ed.Engineer.IsDeleted
                              && ed.Role != null && ed.Role.Name == teamleadRoleName);
             if (hasViaDepRole) return true;
 
@@ -475,6 +513,180 @@ namespace Contracting.Infrustructure.Features.business
         // scope; other engineers only see unassigned requests in team-lead-less departments they belong
         // to, plus anything already assigned to or supervised by them. Mirrors
         // EngineerRequestService.ApplyEngineerRequestVisibilityAsync.
+        /// <summary>
+        /// Where this sheet sits in its workflow, and what the caller may do about it — the same
+        /// contract as the engineer-request endpoint of the same name, so one client screen serves
+        /// both. <c>hasWorkflow = false</c> means no workflow is configured for this request type,
+        /// and the client keeps its existing status-based UI.
+        /// </summary>
+        public async Task<ErrorOr<RequestWorkflowStateDto>> GetWorkflowStateAsync(
+            Guid id, CancellationToken cancellationToken = default)
+        {
+            var query = _db.LaborAttendanceRequests
+                .Include(r => r.Activities).ThenInclude(a => a.Engineer)
+                .Where(r => r.Id == id && !r.IsDeleted)
+                .AsSplitQuery();
+
+            query = await ApplyLaborAttendanceVisibilityAsync(query);
+            var request = await query.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+
+            if (request is null)
+                return Error.NotFound("LaborAttendance.NotFound", "Labor attendance request not found.");
+
+            var history = (request.Activities ?? new List<LaborAttendanceActivity>())
+                .Select(a => new WorkflowStagePass(
+                    a.FromStageId,
+                    a.ToStageId,
+                    a.ActionType,
+                    a.EngineerId,
+                    a.Engineer == null ? null : $"{a.Engineer.nameEn} / {a.Engineer.nameAr}",
+                    a.CreatedDate,
+                    a.Comments));
+
+            return await _workflow.GetStateAsync(request, history, cancellationToken);
+        }
+
+        // ---------------- COST CONTROL / FINANCE LINE REVIEW ----------------
+
+        /// <summary>
+        /// What the review screen needs per worker row, and the current review state. Read-only,
+        /// so it is scoped by the ordinary visibility rules rather than by who may adjust — the
+        /// same way the engineer-request review context behaves.
+        /// </summary>
+        public async Task<ErrorOr<LineItemReviewSummaryDto>> GetLineItemReviewContextAsync(
+            Guid id, CancellationToken cancellationToken = default)
+        {
+            var query = _db.LaborAttendanceRequests
+                .Include(r => r.Records).ThenInclude(i => i.AdjustedBy)
+                .Where(r => r.Id == id && !r.IsDeleted)
+                .AsSplitQuery();
+
+            query = await ApplyLaborAttendanceVisibilityAsync(query);
+            var request = await query.AsNoTracking().FirstOrDefaultAsync(cancellationToken);
+
+            if (request is null)
+                return Error.NotFound("LaborAttendance.NotFound", "Labor attendance request not found.");
+
+            return BuildLineReviewSummary(request.Records);
+        }
+
+        /// <summary>
+        /// Applies a reviewer's decisions: cut a claimed amount, or strike a worker row off with a
+        /// reason. The claimed amount is never overwritten and no row is ever deleted, so the
+        /// original sheet stays auditable and the supervisor can see what was cut and why.
+        /// </summary>
+        public async Task<ErrorOr<LineItemReviewSummaryDto>> ReviewLineItemsAsync(
+            Guid id, ReviewLineItemsDto dto, CancellationToken cancellationToken = default)
+        {
+            var request = await _db.LaborAttendanceRequests
+                .Include(r => r.Records)
+                .FirstOrDefaultAsync(r => r.Id == id && !r.IsDeleted, cancellationToken);
+
+            if (request is null)
+                return Error.NotFound("LaborAttendance.NotFound", "Labor attendance request not found.");
+
+            var stage = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
+            if (stage.IsError) return stage.Errors;
+
+            if (dto.Items is null || dto.Items.Count == 0)
+                return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
+
+            var engineerId = await _db.Engineers
+                .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
+                .Select(e => (Guid?)e.Id)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            var now = DateTimeHelper.Now;
+            var unresolved = new List<Guid>();
+            var adjusted = 0;
+
+            foreach (var decision in dto.Items)
+            {
+                if (decision.IsExcluded && string.IsNullOrWhiteSpace(decision.ExclusionReason))
+                    return Error.Validation("Review.ReasonRequired",
+                        "A reason is required for every item being excluded.");
+
+                var record = request.Records?.FirstOrDefault(i => i.Id == decision.ItemId);
+                if (record is null) { unresolved.Add(decision.ItemId); continue; }
+
+                if (decision.ApprovedAmount.HasValue)
+                {
+                    if (decision.ApprovedAmount.Value < 0)
+                        return Error.Validation("Review.NegativeAmount",
+                            "An approved amount cannot be negative.");
+
+                    // A review exists to cut a claim down to what is approved, not to inflate it.
+                    if (decision.ApprovedAmount.Value > record.TotalAmount)
+                        return Error.Validation("Review.AboveRequested",
+                            $"Approved amount ({decision.ApprovedAmount}) cannot exceed the claimed amount ({record.TotalAmount}).");
+
+                    record.ApprovedAmount = decision.ApprovedAmount.Value;
+                }
+
+                record.IsExcluded = decision.IsExcluded;
+                record.ExclusionReason = decision.IsExcluded ? decision.ExclusionReason : null;
+                record.AdjustedById = engineerId;
+                record.AdjustedAt = now;
+                adjusted++;
+            }
+
+            if (unresolved.Count > 0)
+                return Error.NotFound("Review.ItemNotFound",
+                    $"Item(s) {string.Join(", ", unresolved)} are not on this sheet.");
+
+            var excludedCount = dto.Items.Count(i => i.IsExcluded);
+            _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
+            {
+                LaborAttendanceRequestId = request.Id,
+                EngineerId               = engineerId,
+                FromStatusId             = request.StatusId,
+                ToStatusId               = request.StatusId ?? Guid.Empty,
+                FromStageId              = stage.Value.Id,
+                ToStageId                = stage.Value.Id,
+                ActionType               = WorkflowActivityTypes.ItemsAdjusted,
+                Comments                 = string.IsNullOrWhiteSpace(dto.Comments)
+                    ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
+                    : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+            });
+
+            await _db.SaveChangesAsync(cancellationToken);
+
+            return await GetLineItemReviewContextAsync(id, cancellationToken);
+        }
+
+        private static LineItemReviewSummaryDto BuildLineReviewSummary(
+            ICollection<LaborAttendanceRecord>? records)
+        {
+            var rows = (records ?? new List<LaborAttendanceRecord>())
+                .Select(i => new LineItemReviewContextDto
+                {
+                    ItemId          = i.Id,
+                    AmountKind      = "Amount",
+                    Name            = i.Name,
+                    Unit            = i.JobTitle,
+                    Notes           = i.Notes,
+                    RequestedAmount = i.TotalAmount,
+                    ApprovedAmount  = i.ApprovedAmount,
+                    IsExcluded      = i.IsExcluded,
+                    ExclusionReason = i.ExclusionReason,
+                    AdjustedByName  = i.AdjustedBy == null
+                        ? null : $"{i.AdjustedBy.nameEn} / {i.AdjustedBy.nameAr}",
+                    AdjustedAt      = i.AdjustedAt,
+                    EffectiveAmount = i.EffectiveAmount
+                })
+                .ToList();
+
+            return new LineItemReviewSummaryDto
+            {
+                ItemCount      = rows.Count,
+                AdjustedCount  = rows.Count(r => r.ApprovedAmount.HasValue || r.IsExcluded),
+                ExcludedCount  = rows.Count(r => r.IsExcluded),
+                RequestedTotal = rows.Sum(r => r.RequestedAmount),
+                EffectiveTotal = rows.Sum(r => r.EffectiveAmount),
+                Items          = rows
+            };
+        }
+
         private async Task<IQueryable<LaborAttendanceRequest>> ApplyLaborAttendanceVisibilityAsync(
             IQueryable<LaborAttendanceRequest> query)
         {
@@ -869,7 +1081,11 @@ namespace Contracting.Infrustructure.Features.business
                     break;
             }
 
-            return await GetByIdAsync(id);
+            // Read back WITHOUT the visibility filter: the change is already committed, and it can
+            // put the request out of the actor's own view (a stage advance moves it to the next
+            // department; assigning it to someone else hides it from a member of a lead-less
+            // department). Filtering here turned a successful action into "404 not found".
+            return await GetByIdCoreAsync(id, applyVisibility: false);
         }
 
         public async Task<ErrorOr<GetLaborAttendanceRequestDto>> ReassignAsync(Guid id, ReassignLaborAttendanceDto dto)
@@ -899,17 +1115,55 @@ namespace Contracting.Infrustructure.Features.business
             var actingEngineer = await _db.Engineers.AsNoTracking()
                 .FirstOrDefaultAsync(e => e.ApplicationUserId == currentUserId);
 
-            if (request.AssignedToId is null || request.AssignedToId == Guid.Empty)
-                return Error.Validation("LaborAttendance.NotAssigned", "Only an already-assigned request can be reassigned.");
+            // A workflow stage advance deliberately clears the assignee, so a sheet arriving in a
+            // department is unassigned and the receiving lead has to hand it to someone. This
+            // therefore covers the first assignment as well as a later reassignment — refusing the
+            // unassigned case left workflow-driven sheets with no way to be distributed.
+            var isCurrentlyAssigned = request.AssignedToId.HasValue
+                                   && request.AssignedToId.Value != Guid.Empty;
 
             if (request.DepartmentId.HasValue && actingEngineer != null)
             {
                 var departmentId = request.DepartmentId.Value;
                 var isManager = await IsEngineerTeamLeadOfDepartmentAsync(actingEngineer.Id, departmentId);
-                var isCurrentAssignee = request.AssignedToId == actingEngineer.Id;
+                var isCurrentAssignee = isCurrentlyAssigned
+                                     && request.AssignedToId == actingEngineer.Id;
 
-                if (!isManager && !isCurrentAssignee)
-                    return Error.Unauthorized("LaborAttendance.Unauthorized", "Only the department team lead or the current assignee can reassign this request.");
+                if (await DepartmentHasTeamLeadAsync(departmentId))
+                {
+                    if (!isManager && !isCurrentAssignee)
+                        return Error.Forbidden("LaborAttendance.TeamLeadOnly",
+                            "Only the department team lead or the current assignee can reassign this request.");
+                }
+                else if (isCurrentlyAssigned)
+                {
+                    // No team lead: only the person holding it may hand it on.
+                    if (!isCurrentAssignee)
+                        return Error.Forbidden("LaborAttendance.AssigneeOnly",
+                            "This request is assigned to another engineer, and the department has no team lead who could reassign it.");
+                }
+                else
+                {
+                    // No team lead and unassigned: any member of the department may take it on.
+                    var isMember = await _db.EngineerDepartments
+                            .AnyAsync(ed => ed.EngineerId == actingEngineer.Id && ed.DepartmentId == departmentId)
+                        || await _db.Engineers
+                            .AnyAsync(e => e.Id == actingEngineer.Id && e.DepartmentId == departmentId);
+
+                    if (!isMember)
+                        return Error.Forbidden("LaborAttendance.NotInDepartment",
+                            "This request is with another department, so it cannot be assigned from here.");
+                }
+
+                // The assignee has to belong to the department that currently holds the sheet, or
+                // it disappears into a department that does not own it and nobody there can act.
+                var assigneeInDepartment = await _db.EngineerDepartments
+                        .AnyAsync(ed => ed.EngineerId == dto.AssignedToId && ed.DepartmentId == departmentId)
+                    || newAssignee.DepartmentId == departmentId;
+
+                if (!assigneeInDepartment)
+                    return Error.Validation("LaborAttendance.AssigneeNotInDepartment",
+                        $"{newAssignee.nameEn} is not a member of the department that holds this request.");
             }
 
             // Reassign only changes the assignee; the status is kept as-is.
@@ -935,7 +1189,11 @@ namespace Contracting.Infrustructure.Features.business
                 $"Request {request.RequestNumber} has been reassigned to you.",
                 id);
 
-            return await GetByIdAsync(id);
+            // Read back WITHOUT the visibility filter: the change is already committed, and it can
+            // put the request out of the actor's own view (a stage advance moves it to the next
+            // department; assigning it to someone else hides it from a member of a lead-less
+            // department). Filtering here turned a successful action into "404 not found".
+            return await GetByIdCoreAsync(id, applyVisibility: false);
         }
 
         private static decimal CalculateTotalAmount(WorkerAttendanceStatus status, decimal dailyRate, decimal overtimeHours)
@@ -986,7 +1244,21 @@ namespace Contracting.Infrustructure.Features.business
             // The sheet moved department, so the previous stage's assignee is no longer the right
             // owner — it lands in the new department's queue unassigned.
             if (transition.ToDepartmentId != transition.FromDepartmentId)
+            {
                 request.AssignedToId = null;
+            }
+            else if (!request.AssignedToId.HasValue || request.AssignedToId.Value == Guid.Empty)
+            {
+                // A department with no team lead has nobody to distribute work, so its stage shows
+                // to every member and whoever acts first takes it — the same claim-by-acting rule
+                // the non-workflow path applies, so a lead-less department is not a dead end.
+                var stageDepartmentId = transition.ToDepartmentId ?? transition.FromDepartmentId;
+                if (stageDepartmentId.HasValue && engineer is not null
+                    && !await DepartmentHasTeamLeadAsync(stageDepartmentId.Value))
+                {
+                    request.AssignedToId = engineer.Id;
+                }
+            }
 
             _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
             {
@@ -1002,7 +1274,11 @@ namespace Contracting.Infrustructure.Features.business
 
             await _db.SaveChangesAsync();
 
-            return await GetByIdAsync(request.Id);
+            // Read back WITHOUT the visibility filter: the change is already committed, and it can
+            // put the request out of the actor's own view (a stage advance moves it to the next
+            // department; assigning it to someone else hides it from a member of a lead-less
+            // department). Filtering here turned a successful action into "404 not found".
+            return await GetByIdCoreAsync(request.Id, applyVisibility: false);
         }
 
         private static GetDropDownStatusDto? MapStatus(Status? s) => s is null ? null : new GetDropDownStatusDto

@@ -30,6 +30,8 @@ namespace Contracting.Domain.Entities.business
             set => StatusId = value;
         }
 
+        Guid? IWorkflowDrivenRequest.WorkflowAssignedToId => AssignedToId;
+
         public Guid? ProjectId { get; set; }
         public Project? Project { get; set; }
         public DateTime RequestDate { get; set; }
