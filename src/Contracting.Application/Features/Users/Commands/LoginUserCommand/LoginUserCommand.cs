@@ -66,6 +66,10 @@ public class LoginUserCommandHandler : IRequestHandler<LoginUserCommand, ErrorOr
         if (!signInResult.Succeeded)
             return Error.Unauthorized("Auth.Unauthorized", _localizer[SharedResourcesKeys.InvalidCredentials]);
 
+        // Deactivated accounts (e.g. engineer deleted) cannot sign in
+        if (!user.IsActive)
+            return Error.Unauthorized("Auth.Unauthorized", _localizer[SharedResourcesKeys.InvalidCredentials]);
+
         // Get engineer with departments
         var engineer = await _db.Engineers
             .Include(e => e.Department)
