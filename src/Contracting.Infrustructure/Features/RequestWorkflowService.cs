@@ -44,21 +44,45 @@ namespace Contracting.Infrustructure.Features
             if (!await _db.Branches.AnyAsync(b => b.Id == dto.BranchId, cancellationToken))
                 return Error.NotFound("Workflow.BranchNotFound", "Branch not found.");
 
+            // A department-scoped workflow governs the requests addressed to that department, so
+            // the department has to belong to the branch the workflow is configured in — otherwise
+            // it could never be selected and the admin would be left with a config that silently
+            // does nothing.
+            var scopeDepartmentId = dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId;
+            if (scopeDepartmentId.HasValue)
+            {
+                var deptBranchId = await _db.Departmentes.AsNoTracking()
+                    .Where(d => d.Id == scopeDepartmentId.Value)
+                    .Select(d => (Guid?)d.BranchId)
+                    .FirstOrDefaultAsync(cancellationToken);
+
+                if (deptBranchId is null)
+                    return Error.NotFound("Workflow.DepartmentNotFound", "Department not found.");
+
+                if (deptBranchId.Value != dto.BranchId)
+                    return Error.Validation("Workflow.DepartmentNotInBranch",
+                        "That department belongs to a different branch, so this workflow could never apply to it.");
+            }
+
             var stageError = await ValidateStagesAsync(dto.Stages, cancellationToken);
             if (stageError is not null) return stageError.Value;
 
             var existing = await _db.RequestWorkflows
                 .FirstOrDefaultAsync(w => w.BranchId == dto.BranchId
                                        && w.RequestType == dto.RequestType
+                                       && w.DepartmentId == scopeDepartmentId
                                        && w.IsActive, cancellationToken);
             if (existing is not null)
                 return Error.Conflict("Workflow.AlreadyConfigured",
-                    "This branch already has an active workflow for that request type. Edit it instead — editing creates a new version.");
+                    scopeDepartmentId.HasValue
+                        ? "That department already has an active workflow for this request type. Edit it instead — editing creates a new version."
+                        : "This branch already has an active default workflow for that request type. Edit it instead — editing creates a new version.");
 
             var workflow = new RequestWorkflow
             {
                 BranchId = dto.BranchId,
                 RequestType = dto.RequestType,
+                DepartmentId = scopeDepartmentId,
                 Version = 1,
                 IsActive = true,
                 NameEn = dto.NameEn,
@@ -89,8 +113,14 @@ namespace Contracting.Infrustructure.Features
             // Requests mid-approval hold a CurrentStageId from this version. Mutating the stage
             // list under them would move or orphan them, so an edit always becomes a new version
             // and the old one is simply retired.
+            // Scoped by department as well: a department override and the branch default are
+            // separate workflows with separate histories, so they number their versions
+            // independently. Without the department in this filter, editing one would jump the
+            // other's version number and the admin screen's history would read as nonsense.
             var nextVersion = await _db.RequestWorkflows
-                .Where(w => w.BranchId == current.BranchId && w.RequestType == current.RequestType)
+                .Where(w => w.BranchId == current.BranchId
+                         && w.RequestType == current.RequestType
+                         && w.DepartmentId == current.DepartmentId)
                 .MaxAsync(w => (int?)w.Version, cancellationToken) ?? current.Version;
 
             current.IsActive = false;
@@ -99,6 +129,10 @@ namespace Contracting.Infrustructure.Features
             {
                 BranchId = current.BranchId,
                 RequestType = current.RequestType,
+                // An edit never re-scopes a workflow: changing which department it governs is a
+                // different operation from editing its stages, and silently moving it would
+                // change which requests it governs with no sign on the screen.
+                DepartmentId = current.DepartmentId,
                 Version = nextVersion + 1,
                 IsActive = true,
                 NameEn = dto.NameEn ?? current.NameEn,
@@ -140,9 +174,13 @@ namespace Contracting.Infrustructure.Features
         public async Task<ErrorOr<List<GetRequestWorkflowDto>>> GetAllForBranchAsync(
             Guid branchId, CancellationToken cancellationToken = default)
         {
+            // Within a request type, the branch default comes first, then the per-department
+            // overrides, each newest version first — the order the config screen reads in.
             var ids = await _db.RequestWorkflows.AsNoTracking()
                 .Where(w => w.BranchId == branchId)
                 .OrderBy(w => w.RequestType)
+                .ThenBy(w => w.DepartmentId.HasValue)
+                .ThenBy(w => w.DepartmentId)
                 .ThenByDescending(w => w.Version)
                 .Select(w => w.Id)
                 .ToListAsync(cancellationToken);
@@ -159,16 +197,77 @@ namespace Contracting.Infrustructure.Features
         public async Task<ErrorOr<GetRequestWorkflowDto>> GetActiveAsync(
             Guid branchId, string requestType, CancellationToken cancellationToken = default)
         {
+            // No department asked for: the branch-wide default.
             var id = await _db.RequestWorkflows.AsNoTracking()
-                .Where(w => w.BranchId == branchId && w.RequestType == requestType && w.IsActive)
+                .Where(w => w.BranchId == branchId && w.RequestType == requestType
+                         && w.DepartmentId == null && w.IsActive)
                 .Select(w => (Guid?)w.Id)
                 .FirstOrDefaultAsync(cancellationToken);
 
             if (id is null)
                 return Error.NotFound("Workflow.NotConfigured",
-                    "No active workflow is configured for this branch and request type.");
+                    "No active default workflow is configured for this branch and request type.");
 
             return await GetByIdAsync(id.Value, cancellationToken);
+        }
+
+        // ---------------- RESOLVE (which workflow will actually run) ----------------
+
+        /// <inheritdoc />
+        public async Task<ErrorOr<ResolvedRequestWorkflowDto>> ResolveAsync(
+            Guid departmentId, string requestType, CancellationToken cancellationToken = default)
+        {
+            if (!RequestTypeKeys.IsWorkflowable(requestType))
+                return Error.Validation("Workflow.InvalidRequestType",
+                    $"RequestType must be one of: {string.Join(", ", RequestTypeKeys.Workflowable)}.");
+
+            var department = await _db.Departmentes.AsNoTracking()
+                .Where(d => d.Id == departmentId)
+                .Select(d => new { d.Id, d.nameEn, d.nameAr, d.BranchId })
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (department is null)
+                return Error.NotFound("Workflow.DepartmentNotFound", "Department not found.");
+
+            // Same rule the engine applies when a request is created, so this answer and what
+            // actually happens cannot drift apart.
+            var candidates = await _db.RequestWorkflows.AsNoTracking()
+                .Where(w => w.BranchId == department.BranchId
+                         && w.RequestType == requestType
+                         && w.IsActive
+                         && (w.DepartmentId == null || w.DepartmentId == departmentId))
+                .Select(w => new { w.Id, w.DepartmentId })
+                .ToListAsync(cancellationToken);
+
+            var chosen = candidates
+                .OrderByDescending(w => w.DepartmentId.HasValue)
+                .FirstOrDefault();
+
+            var result = new ResolvedRequestWorkflowDto
+            {
+                DepartmentId   = department.Id,
+                DepartmentNameEn = department.nameEn,
+                DepartmentNameAr = department.nameAr,
+                RequestType    = requestType,
+                HasDefault     = candidates.Any(w => w.DepartmentId == null),
+                HasOwnWorkflow = candidates.Any(w => w.DepartmentId != null)
+            };
+
+            if (chosen is null)
+            {
+                result.Source = RequestWorkflowSources.None;
+                return result;
+            }
+
+            result.Source = chosen.DepartmentId.HasValue
+                ? RequestWorkflowSources.Department
+                : RequestWorkflowSources.BranchDefault;
+
+            var workflow = await GetByIdAsync(chosen.Id, cancellationToken);
+            if (workflow.IsError) return workflow.Errors;
+
+            result.Workflow = workflow.Value;
+            return result;
         }
 
         public async Task<ErrorOr<GetRequestWorkflowDto>> GetByIdAsync(
@@ -176,6 +275,7 @@ namespace Contracting.Infrustructure.Features
         {
             var workflow = await _db.RequestWorkflows.AsNoTracking()
                 .Include(w => w.Branch)
+                .Include(w => w.Department)
                 .Include(w => w.Stages)
                 .FirstOrDefaultAsync(w => w.Id == id, cancellationToken);
 
@@ -218,6 +318,10 @@ namespace Contracting.Infrustructure.Features
                 BranchNameEn = workflow.Branch?.nameEn,
                 BranchNameAr = workflow.Branch?.nameAr,
                 RequestType = workflow.RequestType,
+                DepartmentId = workflow.DepartmentId,
+                DepartmentNameEn = workflow.Department?.nameEn,
+                DepartmentNameAr = workflow.Department?.nameAr,
+                IsBranchDefault = workflow.DepartmentId is null,
                 Version = workflow.Version,
                 IsActive = workflow.IsActive,
                 NameEn = workflow.NameEn,

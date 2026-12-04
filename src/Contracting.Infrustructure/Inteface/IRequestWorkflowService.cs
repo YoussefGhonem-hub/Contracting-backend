@@ -24,8 +24,20 @@ namespace Contracting.Infrustructure.Inteface
         /// <summary>Every workflow version configured for a branch, newest first.</summary>
         Task<ErrorOr<List<GetRequestWorkflowDto>>> GetAllForBranchAsync(Guid branchId, CancellationToken cancellationToken = default);
 
-        /// <summary>The active version for a branch + request type, or a not-found error when none is configured.</summary>
+        /// <summary>
+        /// The active **branch default** for a branch + request type, or a not-found error when
+        /// none is configured. To ask what a particular department will actually run — which may
+        /// be its own workflow instead of this one — use <see cref="ResolveAsync"/>.
+        /// </summary>
         Task<ErrorOr<GetRequestWorkflowDto>> GetActiveAsync(Guid branchId, string requestType, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Which workflow a request addressed to <paramref name="departmentId"/> would run, and
+        /// why: the department's own workflow, the branch default, or none. Resolved by the same
+        /// rule the engine applies when a request is created, so the config screen's answer and
+        /// the real behaviour cannot drift apart.
+        /// </summary>
+        Task<ErrorOr<ResolvedRequestWorkflowDto>> ResolveAsync(Guid departmentId, string requestType, CancellationToken cancellationToken = default);
 
         Task<ErrorOr<GetRequestWorkflowDto>> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
 

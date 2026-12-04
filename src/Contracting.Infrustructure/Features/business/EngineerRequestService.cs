@@ -92,9 +92,13 @@ public class EngineerRequestService : IEngineerRequestService
         if (request.PriorityId == Guid.Empty) request.PriorityId = null;
         if (request.EngineerId == Guid.Empty) request.EngineerId = null;
 
-        // Find the Team Lead for the selected department (via EngineerDepartments first, then legacy)
+        // Find the Team Lead for the selected department (via EngineerDepartments first, then
+        // legacy). Soft-deleted engineers are skipped: picking one would hand the request to an
+        // account that can no longer sign in, and stop the legacy lookup below from running.
         var teamLead = await _db.EngineerDepartments
-            .Where(ed => ed.DepartmentId == request.DepartmentId && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
+            .Where(ed => ed.DepartmentId == request.DepartmentId
+                      && ed.Engineer != null && !ed.Engineer.IsDeleted
+                      && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
             .Select(ed => ed.Engineer!.ApplicationUserId)
             .FirstOrDefaultAsync();
 
@@ -954,25 +958,7 @@ public class EngineerRequestService : IEngineerRequestService
         if (!allEngineerDeptIds.Any())
             return query.Where(r => r.assignToId == engineer.Id || r.EngineerId == engineer.Id);
 
-        var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                         join role in _db.Roles on ed.RoleId equals role.Id
-                                         where allEngineerDeptIds.Contains(ed.DepartmentId)
-                                               && role.Name == RoleNames.Teamleadengineer
-                                         select ed.DepartmentId)
-                                        .Distinct()
-                                        .ToListAsync(cancellationToken);
-
-        var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                           join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                           join role in _db.Roles on userRole.RoleId equals role.Id
-                                           where allEngineerDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                 && role.Name == RoleNames.Teamleadengineer
-                                           select eng.DepartmentId!.Value)
-                                          .Distinct()
-                                          .ToListAsync(cancellationToken);
-
-        foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
-            deptIdsWithTeamLead.Add(id);
+        var deptIdsWithTeamLead = await GetDepartmentsWithTeamLeadAsync(allEngineerDeptIds, cancellationToken);
 
         var deptsWithoutTeamLead = allEngineerDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
         var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => allEngineerDeptIds.Contains(d)).ToList();
@@ -1850,9 +1836,12 @@ public class EngineerRequestService : IEngineerRequestService
             if (transition.IsCompletion || transition.IsRejection || transition.IsInfoRequest) return;
             if (transition.ToDepartmentId is null || transition.ToDepartmentId == transition.FromDepartmentId) return;
 
-            // Prefer the next department's team lead; with no lead, tell everyone in it.
+            // Prefer the next department's team lead; with no lead, tell everyone in it. A
+            // soft-deleted engineer is not a lead for this purpose — counting one would send the
+            // notification to an account that can no longer sign in and skip the fallback.
             var leadUserIds = await _db.EngineerDepartments
                 .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value
+                          && ed.Engineer != null && !ed.Engineer.IsDeleted
                           && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
                 .Select(ed => ed.Engineer!.ApplicationUserId)
                 .ToListAsync();
@@ -1860,7 +1849,8 @@ public class EngineerRequestService : IEngineerRequestService
             if (leadUserIds.Count == 0)
             {
                 leadUserIds = await _db.EngineerDepartments
-                    .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value)
+                    .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value
+                              && ed.Engineer != null && !ed.Engineer.IsDeleted)
                     .Select(ed => ed.Engineer!.ApplicationUserId)
                     .ToListAsync();
 
@@ -2405,8 +2395,12 @@ public class EngineerRequestService : IEngineerRequestService
     {
         try
         {
+            // Soft-deleted engineers are excluded on both sides: a deleted "lead" would otherwise
+            // make this list non-empty, swallow the notification into an account that can no longer
+            // sign in, and stop the whole-department fallback below from ever running.
             var recipients = await _db.EngineerDepartments
                 .Where(ed => ed.DepartmentId == departmentId
+                          && ed.Engineer != null && !ed.Engineer.IsDeleted
                           && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
                 .Select(ed => ed.Engineer!.ApplicationUserId)
                 .ToListAsync();
@@ -2414,7 +2408,8 @@ public class EngineerRequestService : IEngineerRequestService
             if (recipients.Count == 0)
             {
                 recipients = await _db.EngineerDepartments
-                    .Where(ed => ed.DepartmentId == departmentId)
+                    .Where(ed => ed.DepartmentId == departmentId
+                              && ed.Engineer != null && !ed.Engineer.IsDeleted)
                     .Select(ed => ed.Engineer!.ApplicationUserId)
                     .ToListAsync();
 
@@ -2959,26 +2954,7 @@ public class EngineerRequestService : IEngineerRequestService
                 var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
 
                 // Bulk fetch teamlead status for the member-departments at once
-                var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                                 join role in _db.Roles on ed.RoleId equals role.Id
-                                                 where memberDeptIds.Contains(ed.DepartmentId)
-                                                       && role.Name == RoleNames.Teamleadengineer
-                                                 select ed.DepartmentId)
-                                                .Distinct()
-                                                .ToListAsync(cancellationToken);
-
-                // Fallback legacy check for depts without EngineerDepartments teamlead
-                var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                                   join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                                   join role in _db.Roles on userRole.RoleId equals role.Id
-                                                   where memberDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                         && role.Name == RoleNames.Teamleadengineer
-                                                   select eng.DepartmentId!.Value)
-                                                  .Distinct()
-                                                  .ToListAsync(cancellationToken);
-
-                foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
-                    deptIdsWithTeamLead.Add(id);
+                var deptIdsWithTeamLead = await GetDepartmentsWithTeamLeadAsync(memberDeptIds, cancellationToken);
 
                 var deptsWithoutTeamLead = memberDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
                 var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
@@ -3514,25 +3490,7 @@ public class EngineerRequestService : IEngineerRequestService
                 var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
 
                 // Bulk fetch which of the member departments have a team lead (someone else)
-                var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                                 join role in _db.Roles on ed.RoleId equals role.Id
-                                                 where memberDeptIds.Contains(ed.DepartmentId)
-                                                       && role.Name == RoleNames.Teamleadengineer
-                                                 select ed.DepartmentId)
-                                                .Distinct()
-                                                .ToListAsync(cancellationToken);
-
-                var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                                   join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                                   join role in _db.Roles on userRole.RoleId equals role.Id
-                                                   where memberDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                         && role.Name == RoleNames.Teamleadengineer
-                                                   select eng.DepartmentId!.Value)
-                                                  .Distinct()
-                                                  .ToListAsync(cancellationToken);
-
-                foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
-                    deptIdsWithTeamLead.Add(id);
+                var deptIdsWithTeamLead = await GetDepartmentsWithTeamLeadAsync(memberDeptIds, cancellationToken);
 
                 var deptsWithoutTeamLead = memberDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
                 var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
@@ -3734,25 +3692,7 @@ public class EngineerRequestService : IEngineerRequestService
                 // Clearances raised by their own team, wherever they were raised to.
                 var teamMemberIds = await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineer.Id, cancellationToken);
 
-                var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                                 join role in _db.Roles on ed.RoleId equals role.Id
-                                                 where memberDeptIds.Contains(ed.DepartmentId)
-                                                       && role.Name == RoleNames.Teamleadengineer
-                                                 select ed.DepartmentId)
-                                                .Distinct()
-                                                .ToListAsync(cancellationToken);
-
-                var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                                   join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                                   join role in _db.Roles on userRole.RoleId equals role.Id
-                                                   where memberDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                         && role.Name == RoleNames.Teamleadengineer
-                                                   select eng.DepartmentId!.Value)
-                                                  .Distinct()
-                                                  .ToListAsync(cancellationToken);
-
-                foreach (var id in legacyTeamLeadDeptIds.Where(id => !deptIdsWithTeamLead.Contains(id)))
-                    deptIdsWithTeamLead.Add(id);
+                var deptIdsWithTeamLead = await GetDepartmentsWithTeamLeadAsync(memberDeptIds, cancellationToken);
 
                 var deptsWithoutTeamLead = memberDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
                 var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
@@ -3998,6 +3938,53 @@ public class EngineerRequestService : IEngineerRequestService
                       select eng.Id).AnyAsync();
     }
 
+    /// <summary>
+    /// Which of <paramref name="departmentIds"/> actually have a team lead — the bulk form of
+    /// <see cref="DepartmentHasTeamLeadAsync"/>, and the single definition every visibility rule
+    /// in this class must use.
+    ///
+    /// "Has a team lead" decides who may see an unassigned request: a department with a lead shows
+    /// it to the lead alone, one without shows it to every member so somebody can pick it up. The
+    /// rule was previously written out by hand at each call site, and those copies counted a
+    /// soft-deleted engineer as the lead, while <see cref="DepartmentHasTeamLeadAsync"/> — used by
+    /// the badge counts — did not. The department then looked led to the lists and lead-less to the
+    /// counts: the badge said six and every list came back empty. An EngineerDepartments row
+    /// outlives the engineer's deletion, so the soft-delete has to be stated on this side; the
+    /// legacy branch below reads _db.Engineers, where the global filter already excludes them.
+    /// </summary>
+    private async Task<List<Guid>> GetDepartmentsWithTeamLeadAsync(
+        IReadOnlyCollection<Guid> departmentIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (departmentIds is null || departmentIds.Count == 0)
+            return new List<Guid>();
+
+        var ids = departmentIds.Distinct().ToList();
+
+        var viaDepartmentRole = await (from ed in _db.EngineerDepartments
+                                       join role in _db.Roles on ed.RoleId equals role.Id
+                                       where ids.Contains(ed.DepartmentId)
+                                             && role.Name == RoleNames.Teamleadengineer
+                                             && ed.Engineer != null && !ed.Engineer.IsDeleted
+                                       select ed.DepartmentId)
+                                      .Distinct()
+                                      .ToListAsync(cancellationToken);
+
+        var viaLegacyColumn = await (from eng in _db.Engineers
+                                     join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                                     join role in _db.Roles on userRole.RoleId equals role.Id
+                                     where ids.Contains(eng.DepartmentId ?? Guid.Empty)
+                                           && role.Name == RoleNames.Teamleadengineer
+                                     select eng.DepartmentId!.Value)
+                                    .Distinct()
+                                    .ToListAsync(cancellationToken);
+
+        foreach (var id in viaLegacyColumn.Where(id => !viaDepartmentRole.Contains(id)))
+            viaDepartmentRole.Add(id);
+
+        return viaDepartmentRole;
+    }
+
     // ---------------- GET REQUEST ACTIVITIES ----------------
     public async Task<List<GetEngineerRequestActiviteDto>> GetRequestActivitiesAsync(Guid requestId)
     {
@@ -4086,16 +4073,16 @@ public class EngineerRequestService : IEngineerRequestService
             ? new List<Guid>()
             : await GetTeamMemberEngineerIdsAsync(teamLeadDeptIds, engineerId, default);
 
+        // Same helper the feeds use, so a badge count and the list it opens can never disagree
+        // about whether a department has a lead. (This used to call DepartmentHasTeamLeadAsync once
+        // per department; the bulk form is the same rule in two queries instead of 2N.)
         var deptsWithoutTeamLead = new List<Guid>();
         var deptsWithTeamLead = new List<Guid>();
         if (!isAdmin && memberDeptIds.Any())
         {
-            foreach (var deptId in memberDeptIds)
-            {
-                if (!await DepartmentHasTeamLeadAsync(deptId))
-                    deptsWithoutTeamLead.Add(deptId);
-            }
-            deptsWithTeamLead = memberDeptIds.Where(d => !deptsWithoutTeamLead.Contains(d)).ToList();
+            deptsWithTeamLead = await GetDepartmentsWithTeamLeadAsync(memberDeptIds);
+            deptsWithoutTeamLead = memberDeptIds.Where(d => !deptsWithTeamLead.Contains(d)).ToList();
+            deptsWithTeamLead = deptsWithTeamLead.Where(d => memberDeptIds.Contains(d)).ToList();
         }
 
         // ── EngineerRequest count (all types — same visibility as GetRequestsByStatusForEngineerAsync) ──

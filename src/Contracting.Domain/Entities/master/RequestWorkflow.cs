@@ -19,12 +19,32 @@ namespace Contracting.Domain.Entities.master
         /// <summary>One of <c>RequestTypeKeys.Workflowable</c>.</summary>
         public string RequestType { get; set; } = string.Empty;
 
+        /// <summary>
+        /// Which department's requests this workflow governs.
+        ///
+        /// <c>null</c> — the branch-wide default for this request type: it applies to every
+        /// department that has no workflow of its own. Every workflow configured before
+        /// per-department workflows existed is one of these, which is why the column is nullable
+        /// rather than required.
+        ///
+        /// Set — an override used only when the request is addressed to that department. The
+        /// department meant here is the one the request was **submitted to** (what becomes
+        /// <c>OriginDepartmentId</c>), not the requester's own department: "requests that go to
+        /// Purchasing take this path" rather than "requests raised by Site take this path".
+        ///
+        /// Resolution is therefore: the addressed department's own workflow, else the branch
+        /// default, else no workflow at all. Deactivating an override makes that department fall
+        /// back to the default on its own.
+        /// </summary>
+        public Guid? DepartmentId { get; set; }
+        public Department? Department { get; set; }
+
         /// <summary>1-based. Incremented each time an admin edits the workflow.</summary>
         public int Version { get; set; } = 1;
 
         /// <summary>
         /// Only the active version is attached to new requests. At most one active version per
-        /// (branch, request type).
+        /// (branch, request type, department) — with the branch default counting as its own slot.
         /// </summary>
         public bool IsActive { get; set; } = true;
 

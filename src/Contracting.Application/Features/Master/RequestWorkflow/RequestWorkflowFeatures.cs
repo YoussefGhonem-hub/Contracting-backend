@@ -34,6 +34,10 @@ namespace Contracting.Application.Features.Master.RequestWorkflow
     public record GetRequestWorkflowByIdQuery(Guid Id)
         : IRequest<ErrorOr<GetRequestWorkflowDto>>;
 
+    /// <summary>Which workflow a request addressed to this department would actually run.</summary>
+    public record ResolveRequestWorkflowQuery(Guid DepartmentId, string RequestType)
+        : IRequest<ErrorOr<ResolvedRequestWorkflowDto>>;
+
     // ── Handlers ─────────────────────────────────────────────────────────────
 
     public class CreateRequestWorkflowHandler
@@ -94,6 +98,16 @@ namespace Contracting.Application.Features.Master.RequestWorkflow
 
         public Task<ErrorOr<GetRequestWorkflowDto>> Handle(GetRequestWorkflowByIdQuery request, CancellationToken cancellationToken)
             => _service.GetByIdAsync(request.Id, cancellationToken);
+    }
+
+    public class ResolveRequestWorkflowHandler
+        : IRequestHandler<ResolveRequestWorkflowQuery, ErrorOr<ResolvedRequestWorkflowDto>>
+    {
+        private readonly IRequestWorkflowService _service;
+        public ResolveRequestWorkflowHandler(IRequestWorkflowService service) => _service = service;
+
+        public Task<ErrorOr<ResolvedRequestWorkflowDto>> Handle(ResolveRequestWorkflowQuery request, CancellationToken cancellationToken)
+            => _service.ResolveAsync(request.DepartmentId, request.RequestType, cancellationToken);
     }
 
     // ── Validators ───────────────────────────────────────────────────────────

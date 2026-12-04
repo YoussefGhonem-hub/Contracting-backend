@@ -59,13 +59,25 @@ namespace Contracting.API.Controllers
             return result.Match(workflows => Ok(workflows), errors => Problem(errors));
         }
 
-        // The active version for a branch + request type. 404 when none is configured, which
-        // means requests of that type keep their pre-workflow behaviour.
+        // The active BRANCH DEFAULT for a branch + request type. 404 when none is configured.
+        // A department with a workflow of its own does not run this one — ask `resolve` for what
+        // a given department will actually do.
         [HttpGet("active/{branchId:guid}/{requestType}")]
         public async Task<IActionResult> GetActive(Guid branchId, string requestType)
         {
             var result = await _mediator.Send(new GetActiveRequestWorkflowQuery(branchId, requestType));
             return result.Match(workflow => Ok(workflow), errors => Problem(errors));
+        }
+
+        // Which workflow a request addressed to this department would actually run, and why:
+        // the department's own, the branch default, or none. Always 200 when the department and
+        // request type are valid — `source: "None"` is the answer for "no workflow at all",
+        // rather than a 404 the config screen would have to special-case.
+        [HttpGet("resolve/{departmentId:guid}/{requestType}")]
+        public async Task<IActionResult> Resolve(Guid departmentId, string requestType)
+        {
+            var result = await _mediator.Send(new ResolveRequestWorkflowQuery(departmentId, requestType));
+            return result.Match(resolved => Ok(resolved), errors => Problem(errors));
         }
 
         // One workflow version, including its in-flight request count

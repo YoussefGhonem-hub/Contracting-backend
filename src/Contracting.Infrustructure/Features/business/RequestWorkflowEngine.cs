@@ -29,16 +29,21 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         if (request.DepartmentId is null || request.DepartmentId == Guid.Empty) return null;
 
         // The workflow is configured per branch, and the branch comes from the department the
-        // request was submitted to.
+        // request was submitted to. That same department also selects the workflow: it may have
+        // one of its own, otherwise it follows the branch default. Read it before the lines below
+        // overwrite DepartmentId with the first stage's department.
+        var addressedDepartmentId = request.DepartmentId.Value;
+
         var branchId = await _db.Departmentes
             .AsNoTracking()
-            .Where(d => d.Id == request.DepartmentId.Value)
+            .Where(d => d.Id == addressedDepartmentId)
             .Select(d => (Guid?)d.BranchId)
             .FirstOrDefaultAsync(cancellationToken);
 
         if (branchId is null) return null;
 
-        var stages = await LoadActiveStagesAsync(branchId.Value, requestType, cancellationToken);
+        var stages = await LoadActiveStagesAsync(
+            branchId.Value, requestType, addressedDepartmentId, cancellationToken);
         if (stages.Count == 0) return null;
 
         var first = stages[0];
@@ -622,15 +627,33 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
 
     // ---------------- STAGE LOADING ----------------
 
+    /// <summary>
+    /// Picks the workflow a request addressed to <paramref name="departmentId"/> should run, and
+    /// returns its stages.
+    ///
+    /// A department may have a workflow of its own; if it does not, it follows the branch-wide
+    /// default (<c>DepartmentId IS NULL</c>), which is what every workflow configured before
+    /// per-department workflows existed is. No default and no override means no workflow, exactly
+    /// as before.
+    ///
+    /// Both candidates are fetched in one query and chosen in memory: the department-scoped row
+    /// sorts first, so "override wins, else default" needs no second round trip.
+    /// </summary>
     private async Task<List<RequestWorkflowStage>> LoadActiveStagesAsync(
-        Guid branchId, string requestType, CancellationToken cancellationToken)
+        Guid branchId, string requestType, Guid departmentId, CancellationToken cancellationToken)
     {
-        var workflowId = await _db.RequestWorkflows.AsNoTracking()
+        var candidates = await _db.RequestWorkflows.AsNoTracking()
             .Where(w => w.BranchId == branchId
                      && w.RequestType == requestType
-                     && w.IsActive)
+                     && w.IsActive
+                     && (w.DepartmentId == null || w.DepartmentId == departmentId))
+            .Select(w => new { w.Id, w.DepartmentId })
+            .ToListAsync(cancellationToken);
+
+        var workflowId = candidates
+            .OrderByDescending(w => w.DepartmentId.HasValue)
             .Select(w => (Guid?)w.Id)
-            .FirstOrDefaultAsync(cancellationToken);
+            .FirstOrDefault();
 
         return workflowId is null
             ? new List<RequestWorkflowStage>()

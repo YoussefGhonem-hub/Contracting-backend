@@ -4386,6 +4386,9 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<DateTimeOffset?>("DeletedDate")
                         .HasColumnType("datetimeoffset");
 
+                    b.Property<Guid?>("DepartmentId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("bit")
@@ -4420,13 +4423,15 @@ namespace Contracting.Infrustructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("DepartmentId");
+
                     b.HasIndex("IsDeleted");
 
-                    b.HasIndex("BranchId", "RequestType")
+                    b.HasIndex("BranchId", "RequestType", "DepartmentId")
                         .IsUnique()
                         .HasFilter("[IsActive] = 1 AND [IsDeleted] = 0");
 
-                    b.HasIndex("BranchId", "RequestType", "Version");
+                    b.HasIndex("BranchId", "RequestType", "DepartmentId", "Version");
 
                     b.ToTable("RequestWorkflows", "master");
                 });
@@ -5970,7 +5975,14 @@ namespace Contracting.Infrustructure.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("Contracting.Domain.Entities.master.Department", "Department")
+                        .WithMany()
+                        .HasForeignKey("DepartmentId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("Branch");
+
+                    b.Navigation("Department");
                 });
 
             modelBuilder.Entity("Contracting.Domain.Entities.master.RequestWorkflowStage", b =>

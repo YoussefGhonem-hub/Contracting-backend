@@ -744,10 +744,17 @@ namespace Contracting.Infrustructure.Features.business
             if (!allEngineerDeptIds.Any())
                 return query.Where(r => r.RequestedById == engineer.Id || r.AssignedToId == engineer.Id);
 
+            // A soft-deleted engineer cannot act, so counting one as the lead would leave the
+            // department looking led while nobody can pick anything up — every member is then shown
+            // only what is already assigned to them. EngineerDepartments rows outlive the engineer's
+            // deletion, so this side has to say so; the legacy branch below reads _db.Engineers,
+            // where the global soft-delete filter already excludes them. Matches
+            // DepartmentHasTeamLeadAsync, which the workflow checks use.
             var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
                                              join role in _db.Roles on ed.RoleId equals role.Id
                                              where allEngineerDeptIds.Contains(ed.DepartmentId)
                                                    && role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer
+                                                   && ed.Engineer != null && !ed.Engineer.IsDeleted
                                              select ed.DepartmentId)
                                             .Distinct()
                                             .ToListAsync();
