@@ -50,6 +50,10 @@ public sealed class RefreshTokenCommandHandler : IRequestHandler<RefreshTokenCom
         if (user is null || currentToken is null)
             return Error.Validation("General.Validation", _localizer[SharedResourcesKeys.RefreshTokenExpire]);
 
+        // Deactivated accounts must not get new tokens
+        if (!user.IsActive)
+            return Error.Unauthorized("Auth.Unauthorized", _localizer[SharedResourcesKeys.InvalidCredentials]);
+
         var ip = _http.HttpContext?.Connection.RemoteIpAddress?.ToString();
 
         // Atomic rotate (no duplicate insert)

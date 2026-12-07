@@ -135,7 +135,13 @@ namespace Contracting.Infrustructure.Features
             if (engineer is null)
                 return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.EngineerNotFound]);
 
+            // Soft-delete the engineer and deactivate its login account so the user can no longer sign in.
+            var user = await _db.Users.FindAsync(engineer.ApplicationUserId);
+
             _db.Engineers.Remove(engineer);
+            if (user is not null)
+                user.IsActive = false;
+
             await _db.SaveChangesAsync();
             return GenericResponse.SuccessResult(_localizer[SharedResourcesKeys.EngineerDeleteSuccess]);
         }
