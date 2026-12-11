@@ -21,6 +21,12 @@ namespace Contracting.Shared.Dtos.MasterDtos.EngineerDto
         public List<RoleDropDownDto>? Roles { get; set; }
         public Guid? DepartmentId { get; set; }
         public GetDepartmentDto? Department { get; set; }
+
+        /// <summary>The employee's shareholder partner, or null when they belong to none.</summary>
+        public Guid? PartnerId { get; set; }
+        public string? PartnerNameEn { get; set; }
+        public string? PartnerNameAr { get; set; }
+
         public List<GetEngineerProjectDto> Projects { get; set; } = new();
         public List<EngineerDepartmentRoleDto> DepartmentRoles { get; set; } = new();
     }

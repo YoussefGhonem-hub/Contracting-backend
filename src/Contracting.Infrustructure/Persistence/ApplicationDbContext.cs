@@ -31,6 +31,8 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, Applicati
     public DbSet<RequestTypeDefaultDepartment> RequestTypeDefaultDepartments => Set<RequestTypeDefaultDepartment>();
     public DbSet<RequestWorkflow> RequestWorkflows => Set<RequestWorkflow>();
     public DbSet<RequestWorkflowStage> RequestWorkflowStages => Set<RequestWorkflowStage>();
+    public DbSet<RequestWorkflowStagePartnerRoute> RequestWorkflowStagePartnerRoutes => Set<RequestWorkflowStagePartnerRoute>();
+    public DbSet<Partner> Partners => Set<Partner>();
     public DbSet<Status> Statuses => Set<Status>();
     public DbSet<EngineerRequest> EngineerRequests => Set<EngineerRequest>();
     public DbSet<EngineerRequestNotes> EngineerRequestNotes => Set<EngineerRequestNotes>();

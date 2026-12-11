@@ -64,7 +64,7 @@ namespace Contracting.Infrustructure.Features
                         "That department belongs to a different branch, so this workflow could never apply to it.");
             }
 
-            var stageError = await ValidateStagesAsync(dto.Stages, cancellationToken);
+            var stageError = await ValidateStagesAsync(dto.Stages, dto.BranchId, cancellationToken);
             if (stageError is not null) return stageError.Value;
 
             var existing = await _db.RequestWorkflows
@@ -107,7 +107,7 @@ namespace Contracting.Infrustructure.Features
             if (current is null)
                 return Error.NotFound("Workflow.NotFound", "Workflow not found.");
 
-            var stageError = await ValidateStagesAsync(dto.Stages, cancellationToken);
+            var stageError = await ValidateStagesAsync(dto.Stages, current.BranchId, cancellationToken);
             if (stageError is not null) return stageError.Value;
 
             // Requests mid-approval hold a CurrentStageId from this version. Mutating the stage
@@ -276,15 +276,31 @@ namespace Contracting.Infrustructure.Features
             var workflow = await _db.RequestWorkflows.AsNoTracking()
                 .Include(w => w.Branch)
                 .Include(w => w.Department)
-                .Include(w => w.Stages)
+                .Include(w => w.Stages).ThenInclude(s => s.PartnerRoutes)
                 .FirstOrDefaultAsync(w => w.Id == id, cancellationToken);
 
             if (workflow is null)
                 return Error.NotFound("Workflow.NotFound", "Workflow not found.");
 
             var stages = workflow.Stages.OrderBy(s => s.Sequence).ToList();
-            var departmentIds = stages.Select(s => s.DepartmentId).Distinct().ToList();
+            var allRoutes = stages.SelectMany(s => s.PartnerRoutes).ToList();
+
+            // Route departments go into the same lookup as the stage departments: the config
+            // screen names both, and "department has no members" is just as worth warning about
+            // for a partner destination as for a fixed one.
+            var departmentIds = stages.Select(s => s.DepartmentId)
+                .Concat(allRoutes.Select(r => r.DepartmentId))
+                .Distinct()
+                .ToList();
             var statusIds = stages.Select(s => s.StatusId).Distinct().ToList();
+
+            var routePartnerIds = allRoutes.Select(r => r.PartnerId).Distinct().ToList();
+            // IgnoreQueryFilters: a retired partner still has rows in an old version's routing
+            // table, and the config screen has to be able to name it rather than show a blank.
+            var routePartners = await _db.Partners.AsNoTracking().IgnoreQueryFilters()
+                .Where(p => routePartnerIds.Contains(p.Id))
+                .Select(p => new { p.Id, p.nameEn, p.nameAr })
+                .ToListAsync(cancellationToken);
 
             var departments = await _db.Departmentes.AsNoTracking()
                 .Where(d => departmentIds.Contains(d.Id))
@@ -366,6 +382,27 @@ namespace Contracting.Infrustructure.Features
                         NameAr = s.NameAr,
                         CanAdjustItems = s.CanAdjustItems,
                         IsFinal = s.IsFinal,
+                        RoutingMode = StageRoutingModes.Normalize(s.RoutingMode),
+                        IsPartnerRouted = StageRoutingModes.Normalize(s.RoutingMode)
+                                          == StageRoutingModes.ByRequesterPartner,
+                        PartnerRoutes = s.PartnerRoutes
+                            .Select(r =>
+                            {
+                                var partner = routePartners.FirstOrDefault(p => p.Id == r.PartnerId);
+                                var routeDept = departments.FirstOrDefault(d => d.Id == r.DepartmentId);
+                                return new GetRequestWorkflowStagePartnerRouteDto
+                                {
+                                    Id = r.Id,
+                                    PartnerId = r.PartnerId,
+                                    PartnerNameEn = partner?.nameEn,
+                                    PartnerNameAr = partner?.nameAr,
+                                    DepartmentId = r.DepartmentId,
+                                    DepartmentNameEn = routeDept?.nameEn,
+                                    DepartmentNameAr = routeDept?.nameAr
+                                };
+                            })
+                            .OrderBy(r => r.PartnerNameEn)
+                            .ToList(),
                         DepartmentHasNoMembers = !populated.Contains(s.DepartmentId)
                     };
                 }).ToList()
@@ -409,8 +446,13 @@ namespace Contracting.Infrustructure.Features
 
         // ---------------- VALIDATION ----------------
 
+        /// <param name="branchId">
+        /// The branch the workflow belongs to. Needed because a partner route may only point at a
+        /// partner of that same branch — routing a stage to another branch's shareholder would put
+        /// the request in front of people who are not in this company's chain at all.
+        /// </param>
         private async Task<Error?> ValidateStagesAsync(
-            List<RequestWorkflowStageInputDto> stages, CancellationToken cancellationToken)
+            List<RequestWorkflowStageInputDto> stages, Guid branchId, CancellationToken cancellationToken)
         {
             if (stages is null || stages.Count < MinStages)
                 return Error.Validation("Workflow.TooFewStages",
@@ -471,20 +513,126 @@ namespace Contracting.Infrustructure.Features
                 return Error.Validation("Workflow.TerminalStatusOnStage",
                     "A stage cannot use a Rejected or Cancelled status — a request there could never advance.");
 
+            return await ValidatePartnerRoutesAsync(stages, branchId, cancellationToken);
+        }
+
+        /// <summary>
+        /// Validates the per-partner routing on whichever stages use it.
+        ///
+        /// Note what is deliberately *not* an error: a partner-routed stage with no routes at all,
+        /// or with routes for only some partners. Both are legal and simply fall back to the
+        /// stage's own department, so an admin can configure one partner at a time without the
+        /// workflow becoming unsavable half-way through. The config screen warns; the API does not
+        /// refuse.
+        /// </summary>
+        private async Task<Error?> ValidatePartnerRoutesAsync(
+            List<RequestWorkflowStageInputDto> stages, Guid branchId, CancellationToken cancellationToken)
+        {
+            foreach (var stage in stages)
+            {
+                if (!string.IsNullOrWhiteSpace(stage.RoutingMode)
+                    && !StageRoutingModes.IsValid(stage.RoutingMode))
+                {
+                    return Error.Validation("Workflow.InvalidRoutingMode",
+                        $"Stage {stage.Sequence} has an unknown routing mode '{stage.RoutingMode}'. " +
+                        $"Valid values: {string.Join(", ", StageRoutingModes.All)}.");
+                }
+            }
+
+            var routedStages = stages
+                .Where(s => StageRoutingModes.Normalize(s.RoutingMode) == StageRoutingModes.ByRequesterPartner)
+                .ToList();
+
+            if (routedStages.Count == 0) return null;
+
+            var routes = routedStages.SelectMany(s => s.PartnerRoutes ?? new()).ToList();
+            if (routes.Count == 0) return null;
+
+            // One destination per partner per stage: two would make routing non-deterministic, and
+            // which one won would depend on insert order. The database refuses it too, but a
+            // readable message beats a unique-index violation.
+            foreach (var stage in routedStages)
+            {
+                var partnerIds = (stage.PartnerRoutes ?? new()).Select(r => r.PartnerId).ToList();
+                if (partnerIds.Count != partnerIds.Distinct().Count())
+                    return Error.Validation("Workflow.DuplicatePartnerRoute",
+                        $"Stage {stage.Sequence} has more than one destination for the same partner.");
+            }
+
+            if (routes.Any(r => r.PartnerId == Guid.Empty))
+                return Error.Validation("Workflow.PartnerRequired",
+                    "Every partner route needs a partner.");
+
+            if (routes.Any(r => r.DepartmentId == Guid.Empty))
+                return Error.Validation("Workflow.RouteDepartmentRequired",
+                    "Every partner route needs a department.");
+
+            var partnerIdsUsed = routes.Select(r => r.PartnerId).Distinct().ToList();
+            var partners = await _db.Partners.AsNoTracking()
+                .Where(p => partnerIdsUsed.Contains(p.Id))
+                .Select(p => new { p.Id, p.BranchId, p.IsActive })
+                .ToListAsync(cancellationToken);
+
+            if (partners.Count != partnerIdsUsed.Count)
+                return Error.NotFound("Workflow.PartnerNotFound",
+                    "One or more partners in the routing table do not exist.");
+
+            if (partners.Any(p => p.BranchId != branchId))
+                return Error.Validation("Workflow.PartnerNotInBranch",
+                    "A stage can only be routed to partners of the same branch as the workflow.");
+
+            // Retired partners are rejected on save but still honoured for requests already in
+            // flight — the engine reads routes past the soft-delete filter on purpose.
+            if (partners.Any(p => !p.IsActive))
+                return Error.Validation("Workflow.PartnerInactive",
+                    "One or more partners in the routing table are no longer active.");
+
+            var routeDepartmentIds = routes.Select(r => r.DepartmentId).Distinct().ToList();
+            var routeDepartments = await _db.Departmentes.AsNoTracking()
+                .Where(d => routeDepartmentIds.Contains(d.Id))
+                .Select(d => new { d.Id, d.BranchId })
+                .ToListAsync(cancellationToken);
+
+            if (routeDepartments.Count != routeDepartmentIds.Count)
+                return Error.NotFound("Workflow.RouteDepartmentNotFound",
+                    "One or more departments in the routing table do not exist.");
+
+            if (routeDepartments.Any(d => d.BranchId != branchId))
+                return Error.Validation("Workflow.RouteDepartmentNotInBranch",
+                    "A stage can only be routed to departments of the same branch as the workflow.");
+
             return null;
         }
 
         private static List<RequestWorkflowStage> BuildStages(List<RequestWorkflowStageInputDto> stages)
             => stages.OrderBy(s => s.Sequence)
-                .Select(s => new RequestWorkflowStage
+                .Select(s =>
                 {
-                    Sequence = s.Sequence,
-                    DepartmentId = s.DepartmentId,
-                    StatusId = s.StatusId,
-                    NameEn = s.NameEn,
-                    NameAr = s.NameAr,
-                    CanAdjustItems = s.CanAdjustItems,
-                    IsFinal = s.IsFinal
+                    var mode = StageRoutingModes.Normalize(s.RoutingMode);
+                    return new RequestWorkflowStage
+                    {
+                        Sequence = s.Sequence,
+                        DepartmentId = s.DepartmentId,
+                        StatusId = s.StatusId,
+                        NameEn = s.NameEn,
+                        NameAr = s.NameAr,
+                        CanAdjustItems = s.CanAdjustItems,
+                        IsFinal = s.IsFinal,
+                        RoutingMode = mode,
+                        // Routes are dropped for a stage that is not partner-routed rather than
+                        // kept dormant: leaving them behind would silently change where the stage
+                        // goes the moment someone flips the mode back on, long after the person
+                        // who configured them has forgotten they exist.
+                        PartnerRoutes = mode == StageRoutingModes.ByRequesterPartner
+                            ? (s.PartnerRoutes ?? new())
+                                .Select(r => new RequestWorkflowStagePartnerRoute
+                                {
+                                    PartnerId = r.PartnerId,
+                                    DepartmentId = r.DepartmentId
+                                })
+                                .ToList()
+                            : new List<RequestWorkflowStagePartnerRoute>()
+                    };
                 })
                 .ToList();
     }

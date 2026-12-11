@@ -1,4 +1,5 @@
 using Contracting.Domain.Common;
+using Contracting.Shared.Constants;
 
 namespace Contracting.Domain.Entities.master
 {
@@ -18,9 +19,32 @@ namespace Contracting.Domain.Entities.master
         /// The department that owns the request while it sits at this stage. Advancing a stage
         /// moves the request into the next stage's department, which is what puts it in that
         /// department's queue.
+        ///
+        /// Under <see cref="StageRoutingModes.ByRequesterPartner"/> this stays required and becomes
+        /// the fallback: it is used when the requester has no partner, or their partner has no row
+        /// in <see cref="PartnerRoutes"/>. Keeping it mandatory is what guarantees a request can
+        /// never be stranded with nowhere to go.
         /// </summary>
         public Guid DepartmentId { get; set; }
         public Department? Department { get; set; }
+
+        /// <summary>
+        /// How this stage picks its department — one of <see cref="StageRoutingModes"/>.
+        /// <c>Fixed</c> (the default, and what every pre-existing stage is) always uses
+        /// <see cref="DepartmentId"/>. <c>ByRequesterPartner</c> looks the requester's partner up in
+        /// <see cref="PartnerRoutes"/> instead.
+        ///
+        /// This is per-stage on purpose: the client wanted partner routing available at any step of
+        /// a workflow — first, second or third — with the other steps staying ordinary.
+        /// </summary>
+        public string RoutingMode { get; set; } = StageRoutingModes.Fixed;
+
+        /// <summary>
+        /// Partner → department map, read only under <c>ByRequesterPartner</c>. Empty is legal and
+        /// simply means the stage behaves like a fixed one.
+        /// </summary>
+        public ICollection<RequestWorkflowStagePartnerRoute> PartnerRoutes { get; set; }
+            = new List<RequestWorkflowStagePartnerRoute>();
 
         /// <summary>
         /// The <c>master.Statuses</c> row the request shows while it sits here. Pointing stages at

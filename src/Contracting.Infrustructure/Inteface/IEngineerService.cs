@@ -31,6 +31,13 @@ namespace Contracting.Infrustructure.Inteface
         Task<List<GetEngineerDropDownDto>> GetEngineerDropdownAsync(Guid departmentId);
         Task<List<GetEngineerProjectDto>> GetEngineerProjectsAsync(Guid engineerId, Guid? branchId = null);
         Task<bool> CheckDepartmentHaveManagerAsync(Guid departmentId, Guid? excludeEngineerId = null);
+
+        /// <summary>
+        /// The engineer's current department, or null when they have none. Used when validating a
+        /// partner assignment on an update that is not also changing department, so the branch can
+        /// still be checked.
+        /// </summary>
+        Task<Guid?> GetEngineerDepartmentIdAsync(Guid engineerId, CancellationToken cancellationToken = default);
         Task UpdateUserRolesAsync(Guid userId, List<Guid> roleIds);
         Task<ApplicationUser> UpdateUserAsync(Guid userId, UpdateEngineerDto dto);
 

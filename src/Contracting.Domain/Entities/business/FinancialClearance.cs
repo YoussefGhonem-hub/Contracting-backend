@@ -31,6 +31,7 @@ namespace Contracting.Domain.Entities.business
         }
 
         Guid? IWorkflowDrivenRequest.WorkflowAssignedToId => AssignedToId;
+        Guid? IWorkflowDrivenRequest.WorkflowRequesterId => RequestedById;
 
         public Guid? ProjectId { get; set; }
         public Project? Project { get; set; }

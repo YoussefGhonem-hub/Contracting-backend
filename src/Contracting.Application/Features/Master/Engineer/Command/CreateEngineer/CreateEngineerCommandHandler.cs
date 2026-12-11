@@ -19,14 +19,16 @@ namespace Contracting.Application.Features.Master.Engineer.Command.CreateEnginee
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly RoleManager<ApplicationRole> _roleManager;
         private readonly IStringLocalizer<SharedResources> _localizer;
+        private readonly IPartnerService _partners;
 
 
-        public CreateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer)
+        public CreateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer, IPartnerService partners)
         {
             _service = service;
             _userManager = userManager;
             _roleManager = roleManager;
             _localizer = localizer;
+            _partners = partners;
         }
 
         public async Task<ErrorOr<GetEngineerDto>> Handle(CreateEngineerCommand request, CancellationToken cancellationToken)
@@ -61,6 +63,12 @@ namespace Contracting.Application.Features.Master.Engineer.Command.CreateEnginee
                         return Error.Validation("Department.ManagerExists", $"Department already has a TeamLead.");
                 }
             }
+
+            // Checked before the identity user is created: a bad partner must fail the whole
+            // request rather than leave an account behind with no engineer attached to it.
+            var partnerError = await _partners.ValidateForDepartmentAsync(
+                request.Engineer.PartnerId, request.Engineer.DepartmentId, cancellationToken);
+            if (partnerError is not null) return partnerError.Value;
 
             // You can add any additional logic here if needed, such as checking user permissions
             // Create User

@@ -15,6 +15,16 @@
         public DateTime? EffectiveDate { get; set; }
         public Guid ApplicationUserId { get; set; }
         public Guid? ChangeDepartmentId { get; set; }
+
+        /// <summary>
+        /// The employee's shareholder partner, or null to clear it.
+        ///
+        /// Note this takes effect on requests already in flight as well as new ones: a
+        /// partner-routed stage resolves the requester's partner each time it is read, so moving
+        /// someone between partners moves their open requests to the other partner's desk. That is
+        /// usually what is wanted, but it is worth warning about on the screen.
+        /// </summary>
+        public Guid? PartnerId { get; set; }
         public List<Guid> Roles { get; set; } = new();
         public List<Guid> ProjectIds { get; set; } = new();
         public List<ProjectAssignDto> Projects { get; set; } = new();

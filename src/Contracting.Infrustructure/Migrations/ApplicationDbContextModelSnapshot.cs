@@ -4029,6 +4029,9 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<DateTimeOffset?>("ModifiedDate")
                         .HasColumnType("datetimeoffset");
 
+                    b.Property<Guid?>("PartnerId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<string>("address")
                         .HasColumnType("nvarchar(max)");
 
@@ -4062,6 +4065,8 @@ namespace Contracting.Infrustructure.Migrations
                     b.HasIndex("DepartmentId");
 
                     b.HasIndex("IsDeleted");
+
+                    b.HasIndex("PartnerId");
 
                     b.ToTable("Engineers", "master");
                 });
@@ -4186,6 +4191,66 @@ namespace Contracting.Infrustructure.Migrations
                         .IsUnique();
 
                     b.ToTable("EngineerProjectFeatures", "master");
+                });
+
+            modelBuilder.Entity("Contracting.Domain.Entities.master.Partner", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Code")
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<Guid>("CreatedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid?>("DeletedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("DeletedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid?>("ModifiedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("ModifiedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("nameAr")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<string>("nameEn")
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BranchId");
+
+                    b.HasIndex("IsDeleted");
+
+                    b.HasIndex("BranchId", "Code")
+                        .IsUnique()
+                        .HasFilter("[Code] IS NOT NULL AND [IsDeleted] = 0");
+
+                    b.ToTable("Partners", "master");
                 });
 
             modelBuilder.Entity("Contracting.Domain.Entities.master.Priority", b =>
@@ -4483,6 +4548,13 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<Guid>("RequestWorkflowId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("RoutingMode")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)")
+                        .HasDefaultValue("Fixed");
+
                     b.Property<int>("Sequence")
                         .HasColumnType("int");
 
@@ -4502,6 +4574,57 @@ namespace Contracting.Infrustructure.Migrations
                         .HasFilter("[IsDeleted] = 0");
 
                     b.ToTable("RequestWorkflowStages", "master");
+                });
+
+            modelBuilder.Entity("Contracting.Domain.Entities.master.RequestWorkflowStagePartnerRoute", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CreatedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid?>("DeletedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("DeletedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("DepartmentId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("bit");
+
+                    b.Property<Guid?>("ModifiedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset?>("ModifiedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<Guid>("PartnerId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("RequestWorkflowStageId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DepartmentId");
+
+                    b.HasIndex("IsDeleted");
+
+                    b.HasIndex("PartnerId");
+
+                    b.HasIndex("RequestWorkflowStageId", "PartnerId")
+                        .IsUnique()
+                        .HasFilter("[IsDeleted] = 0");
+
+                    b.ToTable("RequestWorkflowStagePartnerRoutes", "master");
                 });
 
             modelBuilder.Entity("Contracting.Domain.Entities.master.SpecialField", b =>
@@ -5877,9 +6000,16 @@ namespace Contracting.Infrustructure.Migrations
                         .WithMany("Engineers")
                         .HasForeignKey("DepartmentId");
 
+                    b.HasOne("Contracting.Domain.Entities.master.Partner", "Partner")
+                        .WithMany("Engineers")
+                        .HasForeignKey("PartnerId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("ApplicationUser");
 
                     b.Navigation("Department");
+
+                    b.Navigation("Partner");
                 });
 
             modelBuilder.Entity("Contracting.Domain.Entities.master.EngineerDepartment", b =>
@@ -5937,6 +6067,17 @@ namespace Contracting.Infrustructure.Migrations
                         .IsRequired();
 
                     b.Navigation("EngineerProject");
+                });
+
+            modelBuilder.Entity("Contracting.Domain.Entities.master.Partner", b =>
+                {
+                    b.HasOne("Contracting.Domain.Entities.master.Branch", "Branch")
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
                 });
 
             modelBuilder.Entity("Contracting.Domain.Entities.master.Project", b =>
@@ -6010,6 +6151,33 @@ namespace Contracting.Infrustructure.Migrations
                     b.Navigation("RequestWorkflow");
 
                     b.Navigation("Status");
+                });
+
+            modelBuilder.Entity("Contracting.Domain.Entities.master.RequestWorkflowStagePartnerRoute", b =>
+                {
+                    b.HasOne("Contracting.Domain.Entities.master.Department", "Department")
+                        .WithMany()
+                        .HasForeignKey("DepartmentId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Contracting.Domain.Entities.master.Partner", "Partner")
+                        .WithMany()
+                        .HasForeignKey("PartnerId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Contracting.Domain.Entities.master.RequestWorkflowStage", "RequestWorkflowStage")
+                        .WithMany("PartnerRoutes")
+                        .HasForeignKey("RequestWorkflowStageId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Department");
+
+                    b.Navigation("Partner");
+
+                    b.Navigation("RequestWorkflowStage");
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<System.Guid>", b =>
@@ -6204,6 +6372,11 @@ namespace Contracting.Infrustructure.Migrations
                     b.Navigation("Features");
                 });
 
+            modelBuilder.Entity("Contracting.Domain.Entities.master.Partner", b =>
+                {
+                    b.Navigation("Engineers");
+                });
+
             modelBuilder.Entity("Contracting.Domain.Entities.master.Project", b =>
                 {
                     b.Navigation("EngineerProjects");
@@ -6212,6 +6385,11 @@ namespace Contracting.Infrustructure.Migrations
             modelBuilder.Entity("Contracting.Domain.Entities.master.RequestWorkflow", b =>
                 {
                     b.Navigation("Stages");
+                });
+
+            modelBuilder.Entity("Contracting.Domain.Entities.master.RequestWorkflowStage", b =>
+                {
+                    b.Navigation("PartnerRoutes");
                 });
 
             modelBuilder.Entity("Contracting.Domain.Entities.master.SpecialField", b =>

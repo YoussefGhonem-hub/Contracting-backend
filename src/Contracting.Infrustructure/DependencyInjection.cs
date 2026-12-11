@@ -68,6 +68,7 @@ public static class DependencyInjection
         services.AddScoped<IPriorityService, PriorityService>();
         services.AddScoped<IRequestTypeDefaultDepartmentService, RequestTypeDefaultDepartmentService>();
         services.AddScoped<IRequestWorkflowService, RequestWorkflowService>();
+        services.AddScoped<IPartnerService, PartnerService>();
         services.AddScoped<IRequestWorkflowEngine, RequestWorkflowEngine>();
         services.AddScoped<IStatueService, StatueService>();
         services.AddScoped<IEngineerRequestService, EngineerRequestService>();

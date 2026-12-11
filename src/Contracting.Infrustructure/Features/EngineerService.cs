@@ -1,4 +1,4 @@
-using Contracting.Shared.Resources;
+﻿using Contracting.Shared.Resources;
 using Contracting.Domain.Entities;
 using Contracting.Domain.Entities.master;
 using Contracting.Shared.CurrentUser;
@@ -45,6 +45,10 @@ namespace Contracting.Infrustructure.Features
                 engineer.DepartmentId = null;
             }
 
+            // Guid.Empty arrives from clients that send an unset picker as a zero guid; stored as
+            // null so it reads as "no partner" rather than as a partner that does not exist.
+            if (engineer.PartnerId == Guid.Empty) engineer.PartnerId = null;
+
             await _db.Engineers.AddAsync(engineer);
             await _db.SaveChangesAsync();
 
@@ -78,6 +82,11 @@ namespace Contracting.Infrustructure.Features
             {
                 engineer.DepartmentId = dto.ChangeDepartmentId.Value;
             }
+
+            // Always applied, including when cleared: an employee who leaves a partner must stop
+            // being routed to that partner's desks, and the only way to say so is to send null.
+            // The handler has already checked the partner belongs to this engineer's branch.
+            engineer.PartnerId = dto.PartnerId == Guid.Empty ? null : dto.PartnerId;
 
             await _db.SaveChangesAsync();
 
@@ -147,6 +156,7 @@ namespace Contracting.Infrustructure.Features
                 var query = _db.Engineers
                     .Include(x => x.Department)
                     .ThenInclude(x => x.Branch)
+                    .Include(x => x.Partner)
                     .Include(x => x.ApplicationUser)
                     .Include(x => x.EngineerProjects)
                         .ThenInclude(ep => ep.Project)
@@ -211,6 +221,10 @@ namespace Contracting.Infrustructure.Features
                         ? userRolesDict[engineer.ApplicationUserId]
                         : new List<RoleDropDownDto>();
                     dto.Projects = MapEngineerProjects(engineer.EngineerProjects);
+                    // Partner names are not properties of the engineer, so Mapster cannot find
+                    // them; set from the included navigation.
+                    dto.PartnerNameEn = engineer.Partner?.nameEn;
+                    dto.PartnerNameAr = engineer.Partner?.nameAr;
                     return dto;
                 }).ToList();
 
@@ -238,6 +252,7 @@ namespace Contracting.Infrustructure.Features
                 var query = _db.Engineers
                     .Include(x => x.Department)
                     .ThenInclude(x=>x.Branch)
+                    .Include(x => x.Partner)
                     .Include(x => x.ApplicationUser)
                     .Include(x => x.EngineerProjects)
                         .ThenInclude(ep => ep.Project)
@@ -294,6 +309,10 @@ namespace Contracting.Infrustructure.Features
                         ? userRolesDict[engineer.ApplicationUserId]
                         : new List<RoleDropDownDto>();
                     dto.Projects = MapEngineerProjects(engineer.EngineerProjects);
+                    // Partner names are not properties of the engineer, so Mapster cannot find
+                    // them; set from the included navigation.
+                    dto.PartnerNameEn = engineer.Partner?.nameEn;
+                    dto.PartnerNameAr = engineer.Partner?.nameAr;
                     return dto;
                 }).ToList();
 
@@ -314,11 +333,19 @@ namespace Contracting.Infrustructure.Features
             }
         }
 
+        public async Task<Guid?> GetEngineerDepartmentIdAsync(
+            Guid engineerId, CancellationToken cancellationToken = default)
+            => await _db.Engineers.AsNoTracking()
+                .Where(e => e.Id == engineerId)
+                .Select(e => e.DepartmentId)
+                .FirstOrDefaultAsync(cancellationToken);
+
         public async Task<GetEngineerDto> GetEngineerByIdAsync(Guid engineerId)
         {
             var engineer = await _db.Engineers
                 .Include(e => e.Department)
                 .ThenInclude(e => e.Branch)
+                .Include(e => e.Partner)
                 .Include(e=>e.ApplicationUser)
                 .Include(e => e.EngineerProjects)
                     .ThenInclude(ep => ep.Project)
@@ -339,6 +366,11 @@ namespace Contracting.Infrustructure.Features
             // Map to DTO
             var dto = _mapper.Map<GetEngineerDto>(engineer);
             dto.ApplicationUserId = engineer.ApplicationUserId;
+
+            // The partner's name is not on the engineer, so Mapster cannot find it; set explicitly.
+            dto.PartnerId = engineer.PartnerId;
+            dto.PartnerNameEn = engineer.Partner?.nameEn;
+            dto.PartnerNameAr = engineer.Partner?.nameAr;
 
             // Get roles for this engineer
             var roles = await _db.UserRoles

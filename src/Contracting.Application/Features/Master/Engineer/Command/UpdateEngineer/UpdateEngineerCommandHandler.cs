@@ -18,13 +18,15 @@ namespace Contracting.Application.Features.Master.Engineer.Command.UpdateEnginee
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly RoleManager<ApplicationRole> _roleManager;
         private readonly IStringLocalizer<SharedResources> _localizer;
+        private readonly IPartnerService _partners;
 
-        public UpdateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer)
+        public UpdateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer, IPartnerService partners)
         {
             _service = service;
             _userManager = userManager;
             _roleManager = roleManager;
             _localizer = localizer;
+            _partners = partners;
         }
 
         public async Task<ErrorOr<GetEngineerDto>> Handle(UpdateEngineerCommand request, CancellationToken cancellationToken)
@@ -67,6 +69,14 @@ namespace Contracting.Application.Features.Master.Engineer.Command.UpdateEnginee
                     }
                 }
             }
+
+            // Validated against the department the engineer is being moved to when one is supplied,
+            // and against the one they are already in otherwise — the service resolves the latter.
+            var partnerError = await _partners.ValidateForDepartmentAsync(
+                request.Engineer.PartnerId,
+                request.Engineer.ChangeDepartmentId ?? await _service.GetEngineerDepartmentIdAsync(request.Engineer.Id),
+                cancellationToken);
+            if (partnerError is not null) return partnerError.Value;
 
             // Update the user details
             var userUpdateResult = await _service.UpdateUserAsync(request.Engineer.ApplicationUserId, request.Engineer);

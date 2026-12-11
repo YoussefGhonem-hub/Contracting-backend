@@ -149,6 +149,19 @@ namespace Contracting.Application.Features.Master.RequestWorkflow
             RuleFor(x => x.StatusId).NotEmpty().WithMessage("Each stage needs a status.");
             RuleFor(x => x.NameEn).MaximumLength(200);
             RuleFor(x => x.NameAr).MaximumLength(200);
+
+            RuleFor(x => x.RoutingMode)
+                .Must(StageRoutingModes.IsValid)
+                .When(x => !string.IsNullOrWhiteSpace(x.RoutingMode))
+                .WithMessage($"RoutingMode must be one of: {string.Join(", ", StageRoutingModes.All)}.");
+
+            // Shape only — that the partners and departments exist, belong to this branch and do
+            // not repeat is checked in the service, where the database is available.
+            RuleForEach(x => x.PartnerRoutes).ChildRules(route =>
+            {
+                route.RuleFor(r => r.PartnerId).NotEmpty().WithMessage("Each partner route needs a partner.");
+                route.RuleFor(r => r.DepartmentId).NotEmpty().WithMessage("Each partner route needs a department.");
+            });
         }
     }
 }

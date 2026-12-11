@@ -20,6 +20,20 @@ namespace Contracting.Domain.Entities.master
         public ApplicationUser ApplicationUser { get; set; }
         public Guid? DepartmentId { get; set; }
         public Department? Department { get; set; }
+
+        /// <summary>
+        /// Which shareholder company inside the branch this employee belongs to. Nullable because
+        /// not every branch is run by partners, and because the 77 engineers that predate this
+        /// column have none until an admin fills them in.
+        ///
+        /// Lives on the engineer rather than the department because a branch's departments are
+        /// functional and shared across all partners, so partner identity is not derivable from
+        /// the department tree. A workflow stage set to route "by requester partner" reads this.
+        /// Null simply means the stage falls back to its fixed department.
+        /// </summary>
+        public Guid? PartnerId { get; set; }
+        public Partner? Partner { get; set; }
+
         public ICollection<EngineerProject> EngineerProjects { get; set; } = new List<EngineerProject>();
         public ICollection<EngineerDepartment> EngineerDepartments { get; set; } = new List<EngineerDepartment>();
     }

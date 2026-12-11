@@ -32,6 +32,7 @@ namespace Contracting.Domain.Entities.business
         }
 
         Guid? IWorkflowDrivenRequest.WorkflowAssignedToId => AssignedToId;
+        Guid? IWorkflowDrivenRequest.WorkflowRequesterId => SupervisorId;
 
         public string? SiteName { get; set; }
         public DateTime AttendanceDate { get; set; }

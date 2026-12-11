@@ -16,6 +16,11 @@ namespace Contracting.Domain.Common
     /// differently (<c>assignToId</c> / <c>AssignedToId</c>) and transfer requests have none at
     /// all. The engine needs it to let a team lead delegate a stage to one of their own engineers,
     /// so it is read-only here — assignment itself stays with each service.
+    ///
+    /// <see cref="WorkflowRequesterId"/> is the same kind of alias for "the engineer who raised
+    /// this": the types name it <c>EngineerId</c>, <c>RequestedById</c> and <c>SupervisorId</c>.
+    /// The engine needs it to look up the requester's partner for a partner-routed stage. Read-only
+    /// — the requester is set once, at creation, by each service.
     /// </summary>
     public interface IWorkflowDrivenRequest
     {
@@ -26,5 +31,6 @@ namespace Contracting.Domain.Common
         Guid? OriginDepartmentId { get; set; }
         Guid? WorkflowStatusId { get; set; }
         Guid? WorkflowAssignedToId { get; }
+        Guid? WorkflowRequesterId { get; }
     }
 }

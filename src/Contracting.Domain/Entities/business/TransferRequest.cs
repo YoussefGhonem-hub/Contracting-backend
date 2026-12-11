@@ -35,6 +35,7 @@ namespace Contracting.Domain.Entities.business
         }
 
         Guid? IWorkflowDrivenRequest.WorkflowAssignedToId => AssignedToId;
+        Guid? IWorkflowDrivenRequest.WorkflowRequesterId => RequestedById;
 
         /// <summary>
         /// Engineer the request is assigned to, set by the team lead via assign/reassign — the same
