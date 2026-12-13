@@ -92,25 +92,9 @@ public class EngineerRequestService : IEngineerRequestService
         if (request.PriorityId == Guid.Empty) request.PriorityId = null;
         if (request.EngineerId == Guid.Empty) request.EngineerId = null;
 
-        // Find the Team Lead for the selected department (via EngineerDepartments first, then
-        // legacy). Soft-deleted engineers are skipped: picking one would hand the request to an
-        // account that can no longer sign in, and stop the legacy lookup below from running.
-        var teamLead = await _db.EngineerDepartments
-            .Where(ed => ed.DepartmentId == request.DepartmentId
-                      && ed.Engineer != null && !ed.Engineer.IsDeleted
-                      && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
-            .Select(ed => ed.Engineer!.ApplicationUserId)
-            .FirstOrDefaultAsync();
-
-        if (teamLead == Guid.Empty)
-        {
-            teamLead = await (from eng in _db.Engineers
-                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                          join role in _db.Roles on userRole.RoleId equals role.Id
-                          where eng.DepartmentId == request.DepartmentId && role.Name == RoleNames.Teamleadengineer
-                          select eng.ApplicationUserId)
-                  .FirstOrDefaultAsync();
-        }
+        // Who to tell is decided *after* the workflow has been attached, further down: a workflow's
+        // first stage moves the request out of the department the requester picked and into the
+        // stage's own department, so resolving the team lead here would answer for the wrong one.
 
         // Handle notes (and their attachments)
         if (dto.EngineerRequestNotes != null && dto.EngineerRequestNotes.Any())
@@ -313,35 +297,13 @@ public class EngineerRequestService : IEngineerRequestService
                             .FirstOrDefaultAsync(r => r.Id == request.Id);
 
 
-        if (teamLead == Guid.Empty)
+        // Tell whoever the request now waits on. request.DepartmentId is read here, after
+        // AttachAsync has possibly moved the request into the first stage's department, so the
+        // lead is looked up in the department that actually holds it.
+        foreach (var userId in await ResolveDepartmentNotificationRecipientsAsync(request.DepartmentId))
         {
-            // No team lead found, notify all engineers in the department (via EngineerDepartments + legacy)
-            var departmentEngineerIds = await _db.EngineerDepartments
-                .Where(ed => ed.DepartmentId == request.DepartmentId)
-                .Select(ed => ed.Engineer!.ApplicationUserId)
-                .ToListAsync();
-
-            var legacyEngineerIds = await _db.Engineers
-                .Where(e => e.DepartmentId == request.DepartmentId)
-                .Select(e => e.ApplicationUserId)
-                .ToListAsync();
-
-            var allEngineerUserIds = departmentEngineerIds.Union(legacyEngineerIds).Distinct();
-            foreach (var engineerUserId in allEngineerUserIds)
-            {
-                await _notificationService.SendNotificationToUserAsync(
-                    engineerUserId,
-                    _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
-                    _localizer[SharedResourcesKeys.NotificationNewRequestBody],
-                    request.Id,
-                    request.DepartmentId);
-            }
-        }
-        else
-        {
-            // Notify only the team lead
             await _notificationService.SendNotificationToUserAsync(
-                teamLead,
+                userId,
                 _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
                 _localizer[SharedResourcesKeys.NotificationNewRequestBody],
                 request.Id,
@@ -1836,33 +1798,10 @@ public class EngineerRequestService : IEngineerRequestService
             if (transition.IsCompletion || transition.IsRejection || transition.IsInfoRequest) return;
             if (transition.ToDepartmentId is null || transition.ToDepartmentId == transition.FromDepartmentId) return;
 
-            // Prefer the next department's team lead; with no lead, tell everyone in it. A
-            // soft-deleted engineer is not a lead for this purpose — counting one would send the
-            // notification to an account that can no longer sign in and skip the fallback.
-            var leadUserIds = await _db.EngineerDepartments
-                .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value
-                          && ed.Engineer != null && !ed.Engineer.IsDeleted
-                          && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
-                .Select(ed => ed.Engineer!.ApplicationUserId)
-                .ToListAsync();
+            // Prefer the next department's team lead; with no lead, tell everyone in it.
+            var leadUserIds = await ResolveDepartmentNotificationRecipientsAsync(transition.ToDepartmentId);
 
-            if (leadUserIds.Count == 0)
-            {
-                leadUserIds = await _db.EngineerDepartments
-                    .Where(ed => ed.DepartmentId == transition.ToDepartmentId.Value
-                              && ed.Engineer != null && !ed.Engineer.IsDeleted)
-                    .Select(ed => ed.Engineer!.ApplicationUserId)
-                    .ToListAsync();
-
-                var legacy = await _db.Engineers
-                    .Where(e => e.DepartmentId == transition.ToDepartmentId.Value && !e.IsDeleted)
-                    .Select(e => e.ApplicationUserId)
-                    .ToListAsync();
-
-                leadUserIds = leadUserIds.Union(legacy).ToList();
-            }
-
-            foreach (var userId in leadUserIds.Distinct().Where(id => id != Guid.Empty))
+            foreach (var userId in leadUserIds)
             {
                 await _notificationService.SendNotificationToUserAsync(
                     userId,
@@ -2395,33 +2334,9 @@ public class EngineerRequestService : IEngineerRequestService
     {
         try
         {
-            // Soft-deleted engineers are excluded on both sides: a deleted "lead" would otherwise
-            // make this list non-empty, swallow the notification into an account that can no longer
-            // sign in, and stop the whole-department fallback below from ever running.
-            var recipients = await _db.EngineerDepartments
-                .Where(ed => ed.DepartmentId == departmentId
-                          && ed.Engineer != null && !ed.Engineer.IsDeleted
-                          && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
-                .Select(ed => ed.Engineer!.ApplicationUserId)
-                .ToListAsync();
+            var recipients = await ResolveDepartmentNotificationRecipientsAsync(departmentId);
 
-            if (recipients.Count == 0)
-            {
-                recipients = await _db.EngineerDepartments
-                    .Where(ed => ed.DepartmentId == departmentId
-                              && ed.Engineer != null && !ed.Engineer.IsDeleted)
-                    .Select(ed => ed.Engineer!.ApplicationUserId)
-                    .ToListAsync();
-
-                var legacy = await _db.Engineers
-                    .Where(e => e.DepartmentId == departmentId && !e.IsDeleted)
-                    .Select(e => e.ApplicationUserId)
-                    .ToListAsync();
-
-                recipients = recipients.Union(legacy).ToList();
-            }
-
-            foreach (var userId in recipients.Distinct().Where(id => id != Guid.Empty))
+            foreach (var userId in recipients)
             {
                 await _notificationService.SendNotificationToUserAsync(
                     userId,
@@ -3936,6 +3851,64 @@ public class EngineerRequestService : IEngineerRequestService
                       join role in _db.Roles on userRole.RoleId equals role.Id
                       where eng.DepartmentId == departmentId && role.Name == teamleadRoleName
                       select eng.Id).AnyAsync();
+    }
+
+    /// <summary>
+    /// Who should be told that a request has landed in <paramref name="departmentId"/>: the team
+    /// lead alone when the department has one, otherwise every member so somebody can pick it up.
+    ///
+    /// "Has a team lead" has to mean here exactly what it means in
+    /// <see cref="GetDepartmentsWithTeamLeadAsync"/>, which decides who may *see* the request. When
+    /// the two disagree the push goes to people every list then refuses: they tap the notification
+    /// and get "Engineer request not found." That is why the legacy source — Engineers.DepartmentId
+    /// plus the identity Teamlead-engineer role — is checked here too, and not only the
+    /// EngineerDepartments role. Soft-deleted engineers count as neither lead nor member: a deleted
+    /// "lead" would swallow the notification into an account that can no longer sign in and stop
+    /// the whole-department fallback from ever running.
+    ///
+    /// Callers must pass the department that *currently holds* the request. A workflow's first
+    /// stage moves a new request out of the department the requester picked, so a lead resolved
+    /// before <c>AttachAsync</c> answers for the wrong department — it used to, and a lead-less
+    /// origin department then broadcast the push to every member of the stage's department.
+    /// </summary>
+    private async Task<List<Guid>> ResolveDepartmentNotificationRecipientsAsync(
+        Guid? departmentId,
+        CancellationToken cancellationToken = default)
+    {
+        if (departmentId is null || departmentId == Guid.Empty) return new List<Guid>();
+        var deptId = departmentId.Value;
+
+        var leads = await _db.EngineerDepartments
+            .Where(ed => ed.DepartmentId == deptId
+                      && ed.Engineer != null && !ed.Engineer.IsDeleted
+                      && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
+            .Select(ed => ed.Engineer!.ApplicationUserId)
+            .ToListAsync(cancellationToken);
+
+        if (leads.Count == 0)
+        {
+            leads = await (from eng in _db.Engineers
+                           join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
+                           join role in _db.Roles on userRole.RoleId equals role.Id
+                           where eng.DepartmentId == deptId && role.Name == RoleNames.Teamleadengineer
+                           select eng.ApplicationUserId)
+                          .ToListAsync(cancellationToken);
+        }
+
+        if (leads.Count > 0)
+            return leads.Distinct().Where(id => id != Guid.Empty).ToList();
+
+        var members = await _db.EngineerDepartments
+            .Where(ed => ed.DepartmentId == deptId && ed.Engineer != null && !ed.Engineer.IsDeleted)
+            .Select(ed => ed.Engineer!.ApplicationUserId)
+            .ToListAsync(cancellationToken);
+
+        var legacyMembers = await _db.Engineers
+            .Where(e => e.DepartmentId == deptId && !e.IsDeleted)
+            .Select(e => e.ApplicationUserId)
+            .ToListAsync(cancellationToken);
+
+        return members.Union(legacyMembers).Distinct().Where(id => id != Guid.Empty).ToList();
     }
 
     /// <summary>

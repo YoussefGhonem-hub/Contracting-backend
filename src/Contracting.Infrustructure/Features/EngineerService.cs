@@ -169,7 +169,15 @@ namespace Contracting.Infrustructure.Features
                             .ThenInclude(p => p.Branch)
                     .Include(x => x.EngineerProjects)
                         .ThenInclude(ep => ep.Features)
-                    .Where(e => e.DepartmentId == departmentId)
+                    // Department membership lives in two places: the EngineerDepartments join
+                    // table (the current one, which also carries the per-department role) and the
+                    // legacy Engineers.DepartmentId column. Matching only the legacy column
+                    // returned an empty list for departments whose members joined through the join
+                    // table — the assignment picker then had nobody to offer, even though the
+                    // assignment itself accepts both sources.
+                    .Where(e => e.DepartmentId == departmentId
+                             || _db.EngineerDepartments.Any(ed => ed.EngineerId == e.Id
+                                                               && ed.DepartmentId == departmentId))
                     .AsNoTracking();
 
                 if (!string.IsNullOrWhiteSpace(name))
@@ -405,7 +413,11 @@ namespace Contracting.Infrustructure.Features
 
         public async Task<List<GetEngineerDropDownDto>> GetEngineerDropdownAsync(Guid departmentId)
         {
-            var engineers = await _db.Engineers.Where(x=>x.DepartmentId == departmentId)
+            // Both membership sources, for the same reason as GetEngineerListAsync above.
+            var engineers = await _db.Engineers
+               .Where(x => x.DepartmentId == departmentId
+                        || _db.EngineerDepartments.Any(ed => ed.EngineerId == x.Id
+                                                          && ed.DepartmentId == departmentId))
                .Include(e => e.Department)
                    .ThenInclude(e => e.Branch) // Ensure Department.Branch is eagerly loaded
                .AsNoTracking()
