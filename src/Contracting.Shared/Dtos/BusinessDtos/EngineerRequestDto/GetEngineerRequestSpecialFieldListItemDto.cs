@@ -32,5 +32,25 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
         /// reviewed, otherwise the submitted value. Null on cells that hold no quantity.
         /// </summary>
         public int? EffectiveQuantity { get; set; }
+
+        // ── Item substitution ────────────────────────────────────────────────
+        // A review stage may replace the material itself, not only its quantity: for a list group
+        // that means rewriting the row's cells (item code, description, unit). `value` above is
+        // still the submitted text; the review's version sits beside it.
+
+        /// <summary>What a review put in this cell's place. Null = this cell was not changed.</summary>
+        public string? ApprovedValue { get; set; }
+
+        /// <summary>Why the material was substituted — stamped on every cell of the row.</summary>
+        public string? SubstitutionReason { get; set; }
+
+        /// <summary>True when a review rewrote this cell. Render submitted → approved.</summary>
+        public bool IsSubstituted { get; set; }
+
+        /// <summary>
+        /// What this cell actually says once the review is taken into account:
+        /// <c>ApprovedValue ?? value</c>. Print this, not <c>value</c>.
+        /// </summary>
+        public string? EffectiveValue { get; set; }
     }
 }

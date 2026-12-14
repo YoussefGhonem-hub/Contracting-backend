@@ -31,5 +31,25 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
         /// already clamps against this.
         /// </summary>
         public int EffectiveQuantity { get; set; }
+
+        // ── Item substitution ────────────────────────────────────────────────
+        // A review stage may replace the material itself, not only its quantity. The requested
+        // item above is never overwritten; the substitute is carried beside it.
+
+        /// <summary>The catalogue item a review put in this line's place. Null = not substituted.</summary>
+        public Guid? ApprovedConstructionItemId { get; set; }
+        public GetConstructionItemDto? ApprovedConstructionItem { get; set; }
+
+        /// <summary>Why the material was substituted.</summary>
+        public string? SubstitutionReason { get; set; }
+
+        /// <summary>True when a review replaced the material. Render requested → approved.</summary>
+        public bool IsSubstituted { get; set; }
+
+        /// <summary>
+        /// The catalogue item that will actually be ordered:
+        /// <c>ApprovedConstructionItemId ?? ConstructionItemId</c>.
+        /// </summary>
+        public Guid EffectiveConstructionItemId { get; set; }
     }
 }

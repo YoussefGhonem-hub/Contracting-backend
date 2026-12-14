@@ -499,6 +499,9 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<Guid?>("AdjustedById")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<Guid?>("ApprovedConstructionItemId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<int?>("ApprovedQuantity")
                         .HasColumnType("int");
 
@@ -545,9 +548,15 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<int?>("ReceivedQuantity")
                         .HasColumnType("int");
 
+                    b.Property<string>("SubstitutionReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("AdjustedById");
+
+                    b.HasIndex("ApprovedConstructionItemId");
 
                     b.HasIndex("ConstructionItemId");
 
@@ -574,6 +583,9 @@ namespace Contracting.Infrustructure.Migrations
 
                     b.Property<int?>("ApprovedQuantity")
                         .HasColumnType("int");
+
+                    b.Property<string>("ApprovedValue")
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
@@ -614,6 +626,10 @@ namespace Contracting.Infrustructure.Migrations
 
                     b.Property<int>("RowIndex")
                         .HasColumnType("int");
+
+                    b.Property<string>("SubstitutionReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
 
                     b.Property<string>("value")
                         .HasMaxLength(1000)
@@ -4986,6 +5002,11 @@ namespace Contracting.Infrustructure.Migrations
                         .HasForeignKey("AdjustedById")
                         .OnDelete(DeleteBehavior.Restrict);
 
+                    b.HasOne("Contracting.Domain.Entities.master.ConstructionItem", "ApprovedConstructionItem")
+                        .WithMany()
+                        .HasForeignKey("ApprovedConstructionItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Contracting.Domain.Entities.master.ConstructionItem", "ConstructionItem")
                         .WithMany()
                         .HasForeignKey("ConstructionItemId")
@@ -5005,6 +5026,8 @@ namespace Contracting.Infrustructure.Migrations
                         .IsRequired();
 
                     b.Navigation("AdjustedBy");
+
+                    b.Navigation("ApprovedConstructionItem");
 
                     b.Navigation("ConstructionItem");
 

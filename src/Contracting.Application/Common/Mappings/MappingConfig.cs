@@ -111,9 +111,14 @@ public static class MappingConfig
             .Map(dest => dest.fieldType, src => src.DepartmentSpecialField != null && src.DepartmentSpecialField.SpecialField != null ? src.DepartmentSpecialField.SpecialField.fieldType : null);
 
         config.NewConfig<EngineerRequestSpecialFieldItem, GetEngineerRequestSpecialFieldItemDto>()
-            .Map(dest => dest.ConstructionItem, src => src.ConstructionItem);
+            .Map(dest => dest.ConstructionItem, src => src.ConstructionItem)
+            // The substitute a review named, so a reader can see requested → approved without a
+            // second call to the catalogue. Null when the line was never substituted.
+            .Map(dest => dest.ApprovedConstructionItem, src => src.ApprovedConstructionItem)
+            .Map(dest => dest.IsSubstituted, src => src.ApprovedConstructionItemId != null);
 
         config.NewConfig<EngineerRequestSpecialFieldListItem, GetEngineerRequestSpecialFieldListItemDto>()
+            .Map(dest => dest.IsSubstituted, src => src.ApprovedValue != null)
             .Map(dest => dest.fieldName, src => src.DepartmentSpecialField != null && src.DepartmentSpecialField.SpecialField != null ? src.DepartmentSpecialField.SpecialField.name : null)
             .Map(dest => dest.fieldType, src => src.DepartmentSpecialField != null && src.DepartmentSpecialField.SpecialField != null ? src.DepartmentSpecialField.SpecialField.fieldType : null)
             .Map(dest => dest.Order, src => src.DepartmentSpecialField != null ? src.DepartmentSpecialField.Order : 0)

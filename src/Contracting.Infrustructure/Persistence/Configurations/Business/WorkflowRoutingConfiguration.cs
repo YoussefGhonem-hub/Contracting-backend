@@ -111,9 +111,16 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
         public void Configure(EntityTypeBuilder<EngineerRequestSpecialFieldItem> builder)
         {
             builder.Property(i => i.ExclusionReason).HasMaxLength(500);
+            builder.Property(i => i.SubstitutionReason).HasMaxLength(500);
             builder.Ignore(i => i.EffectiveQuantity);
+            builder.Ignore(i => i.EffectiveConstructionItemId);
             builder.HasOne(i => i.AdjustedBy).WithMany()
                 .HasForeignKey(i => i.AdjustedById).OnDelete(DeleteBehavior.Restrict);
+
+            // The substitute a review named. Restrict: a catalogue item that some request's review
+            // has already settled on must not vanish from under it.
+            builder.HasOne(i => i.ApprovedConstructionItem).WithMany()
+                .HasForeignKey(i => i.ApprovedConstructionItemId).OnDelete(DeleteBehavior.Restrict);
         }
     }
 
@@ -122,7 +129,9 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
         public void Configure(EntityTypeBuilder<EngineerRequestSpecialFieldListItem> builder)
         {
             builder.Property(i => i.ExclusionReason).HasMaxLength(500);
+            builder.Property(i => i.SubstitutionReason).HasMaxLength(500);
             builder.Ignore(i => i.EffectiveQuantity);
+            builder.Ignore(i => i.EffectiveValue);
             builder.HasOne(i => i.AdjustedBy).WithMany()
                 .HasForeignKey(i => i.AdjustedById).OnDelete(DeleteBehavior.Restrict);
         }

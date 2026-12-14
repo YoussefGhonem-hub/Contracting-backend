@@ -372,6 +372,11 @@ public class EngineerRequestService : IEngineerRequestService
                 return Error.Validation("Engineer.NotInDepartment", "The selected engineer does not belong to the chosen department.");
         }
 
+        // Special fields belong to the department the request is raised to, so they are validated
+        // against that department before anything is written.
+        var specialFieldError = await ValidateInternalRequestSpecialFieldsAsync(dto);
+        if (specialFieldError.HasValue) return specialFieldError.Value;
+
         var firstStatus = await _db.Statuses
             .AsNoTracking()
             .FirstOrDefaultAsync(s => s.orderNumber == 1);
@@ -433,6 +438,51 @@ public class EngineerRequestService : IEngineerRequestService
         }
 
         await _db.EngineerRequests.AddAsync(request);
+
+        // Special-field answers. Written exactly as a site engineer's request writes them — same
+        // tables, same columns — so every reader (request details, the printable report, the
+        // review screen) already knows how to show them.
+        if (dto.SpecialFieldValues is { Count: > 0 })
+        {
+            foreach (var sfv in dto.SpecialFieldValues)
+            {
+                await _db.EngineerRequestSpecialFieldValues.AddAsync(new EngineerRequestSpecialFieldValue
+                {
+                    EngineerRequestId = request.Id,
+                    DepartmentSpecialFieldId = sfv.DepartmentSpecialFieldId,
+                    value = sfv.value
+                });
+            }
+        }
+
+        if (dto.SpecialFieldItems is { Count: > 0 })
+        {
+            foreach (var item in dto.SpecialFieldItems)
+            {
+                await _db.EngineerRequestSpecialFieldItems.AddAsync(new EngineerRequestSpecialFieldItem
+                {
+                    EngineerRequestId = request.Id,
+                    DepartmentSpecialFieldId = item.DepartmentSpecialFieldId,
+                    ConstructionItemId = item.ConstructionItemId,
+                    Quantity = item.Quantity
+                });
+            }
+        }
+
+        if (dto.SpecialFieldListItems is { Count: > 0 })
+        {
+            foreach (var item in dto.SpecialFieldListItems)
+            {
+                await _db.EngineerRequestSpecialFieldListItems.AddAsync(new EngineerRequestSpecialFieldListItem
+                {
+                    EngineerRequestId = request.Id,
+                    DepartmentSpecialFieldId = item.DepartmentSpecialFieldId,
+                    RowIndex = item.RowIndex,
+                    value = item.value
+                });
+            }
+        }
+
         await _db.SaveChangesAsync();
 
         if (assignedEngineer is not null)
@@ -463,6 +513,15 @@ public class EngineerRequestService : IEngineerRequestService
             .Include(r => r.EngineerRequestNotes).ThenInclude(n => n.Engineer)
             .Include(r => r.EngineerRequestAttachments)
             .Include(r => r.EngineerRequestActivites)
+            .Include(r => r.SpecialFieldValues)
+                .ThenInclude(v => v.DepartmentSpecialField)
+                    .ThenInclude(psf => psf!.SpecialField)
+            .Include(r => r.SpecialFieldItems)
+                .ThenInclude(i => i.ConstructionItem)
+                    .ThenInclude(c => c!.Units)
+            .Include(r => r.SpecialFieldListItems)
+                .ThenInclude(i => i.DepartmentSpecialField)
+                    .ThenInclude(psf => psf!.SpecialField)
             .AsSplitQuery()
             .AsNoTracking()
             .FirstOrDefaultAsync(r => r.Id == request.Id);
@@ -470,6 +529,68 @@ public class EngineerRequestService : IEngineerRequestService
         var dto2 = _mapper.Map<GetAllEngineerRequestDto>(created);
         dto2.RequestType = "InternalRequest";
         return dto2;
+    }
+
+    /// <summary>
+    /// Checks every special-field answer on an internal request before any of it is written.
+    ///
+    /// The department check is the important one: a <c>DepartmentSpecialFieldId</c> identifies one
+    /// field of one department, so a field belonging to another department would be stored against
+    /// a request no screen would ever render it on — it would look saved and be invisible. The
+    /// client picks the department first and reads its fields from
+    /// <c>GET /api/Department/{departmentId}/special-fields</c>, so sending a foreign id is a bug,
+    /// not a user action, and is better rejected loudly.
+    /// </summary>
+    private async Task<Error?> ValidateInternalRequestSpecialFieldsAsync(
+        CreateInternalRequestDto dto, CancellationToken cancellationToken = default)
+    {
+        var valueFieldIds = dto.SpecialFieldValues?.Select(v => v.DepartmentSpecialFieldId) ?? Enumerable.Empty<Guid>();
+        var itemFieldIds = dto.SpecialFieldItems?.Select(i => i.DepartmentSpecialFieldId) ?? Enumerable.Empty<Guid>();
+        var listFieldIds = (dto.SpecialFieldListItems?.Select(i => i.DepartmentSpecialFieldId) ?? Enumerable.Empty<Guid>()).ToList();
+
+        var allFieldIds = valueFieldIds.Concat(itemFieldIds).Concat(listFieldIds).Distinct().ToList();
+        if (allFieldIds.Count == 0) return null;
+
+        var fields = await _db.DepartmentSpecialFields
+            .AsNoTracking()
+            .Where(dsf => allFieldIds.Contains(dsf.Id))
+            .Select(dsf => new { dsf.Id, dsf.DepartmentId, dsf.ListGroupKey })
+            .ToListAsync(cancellationToken);
+
+        var missingFieldId = allFieldIds.Except(fields.Select(f => f.Id)).FirstOrDefault();
+        if (missingFieldId != Guid.Empty)
+            return Error.NotFound("DepartmentSpecialField.NotFound", _localizer[SharedResourcesKeys.NotFound]);
+
+        if (fields.Any(f => f.DepartmentId != dto.DepartmentId))
+            return Error.Validation("DepartmentSpecialField.WrongDepartment",
+                "One of the special fields does not belong to the department this request is raised to.");
+
+        // A repeatable row can only be sent for a field configured as a list group.
+        var nonListField = fields.FirstOrDefault(f =>
+            listFieldIds.Contains(f.Id) && string.IsNullOrWhiteSpace(f.ListGroupKey));
+        if (nonListField is not null)
+            return Error.Validation("SpecialField.NotList",
+                "This field is not configured as a repeatable list.");
+
+        // Fields whose type is the catalogue picker carry an item id in `value`.
+        var constructionItemError = await ValidateConstructionItemFieldsAsync(dto.SpecialFieldValues, cancellationToken);
+        if (constructionItemError.HasValue) return constructionItemError.Value;
+
+        if (dto.SpecialFieldItems is { Count: > 0 })
+        {
+            var itemIds = dto.SpecialFieldItems.Select(i => i.ConstructionItemId).Distinct().ToList();
+            var existingItemIds = await _db.ConstructionItems
+                .AsNoTracking()
+                .Where(ci => itemIds.Contains(ci.Id))
+                .Select(ci => ci.Id)
+                .ToListAsync(cancellationToken);
+
+            var missingItemId = itemIds.Except(existingItemIds).FirstOrDefault();
+            if (missingItemId != Guid.Empty)
+                return Error.NotFound("ConstructionItem.NotFound", _localizer[SharedResourcesKeys.ConstructionItemNotFound]);
+        }
+
+        return null;
     }
 
     // ---------------- UPDATE ----------------
@@ -1191,6 +1312,18 @@ public class EngineerRequestService : IEngineerRequestService
                 .Include(r => r.EngineerRequestActivites)
                     .ThenInclude(a => a.Status)
                 .Include(r => r.EngineerRequestAttachments)
+                // The answers to the receiving department's special fields. Without these the
+                // list returned empty arrays for requests that do carry them, and the client had
+                // to re-fetch every row by id just to see the data it had just submitted.
+                .Include(r => r.SpecialFieldValues)
+                    .ThenInclude(v => v.DepartmentSpecialField)
+                        .ThenInclude(psf => psf!.SpecialField)
+                .Include(r => r.SpecialFieldItems)
+                    .ThenInclude(i => i.ConstructionItem)
+                        .ThenInclude(c => c!.Units)
+                .Include(r => r.SpecialFieldListItems)
+                    .ThenInclude(i => i.DepartmentSpecialField)
+                        .ThenInclude(psf => psf!.SpecialField)
                 .AsSplitQuery()
                 .AsNoTracking()
                 .Where(r => !r.IsDeleted && r.RequestType == "InternalRequest");
@@ -1855,6 +1988,7 @@ public class EngineerRequestService : IEngineerRequestService
     {
         var query = _db.EngineerRequests
             .Include(r => r.SpecialFieldItems).ThenInclude(i => i.ConstructionItem).ThenInclude(c => c!.Units)
+            .Include(r => r.SpecialFieldItems).ThenInclude(i => i.ApprovedConstructionItem).ThenInclude(c => c!.Units)
             .Include(r => r.SpecialFieldItems).ThenInclude(i => i.AdjustedBy)
             .Include(r => r.SpecialFieldListItems).ThenInclude(i => i.DepartmentSpecialField).ThenInclude(d => d!.SpecialField)
             .Include(r => r.SpecialFieldListItems).ThenInclude(i => i.AdjustedBy)
@@ -1871,8 +2005,10 @@ public class EngineerRequestService : IEngineerRequestService
 
         // Picker-based items carry a ConstructionItemId, so "previously purchased" can be summed
         // per item across the project's earlier requests.
+        // Keyed by the item that would actually be ordered, so a substituted line is totalled
+        // against the substitute rather than the material the review rejected.
         var constructionItemIds = (request.SpecialFieldItems ?? new List<EngineerRequestSpecialFieldItem>())
-            .Select(i => i.ConstructionItemId).Distinct().ToList();
+            .Select(i => i.EffectiveConstructionItemId).Distinct().ToList();
 
         var previouslyPurchased = await GetPreviouslyPurchasedAsync(
             request.ProjectId, request.Id, constructionItemIds, cancellationToken);
@@ -1889,7 +2025,7 @@ public class EngineerRequestService : IEngineerRequestService
                 NameAr = i.ConstructionItem?.nameAr,
                 Unit = i.ConstructionItem?.Units?.FirstOrDefault()?.nameEn,
                 RequestedQuantity = i.Quantity,
-                PreviouslyPurchasedQuantity = previouslyPurchased.TryGetValue(i.ConstructionItemId, out var qty) ? qty : 0,
+                PreviouslyPurchasedQuantity = previouslyPurchased.TryGetValue(i.EffectiveConstructionItemId, out var qty) ? qty : 0,
                 BoqQuantity = null,            // no BOQ module yet — see RequestItemReviewContextDto
                 BoqRemainingQuantity = null,
                 ApprovedQuantity = i.ApprovedQuantity,
@@ -1897,7 +2033,21 @@ public class EngineerRequestService : IEngineerRequestService
                 ExclusionReason = i.ExclusionReason,
                 AdjustedByName = i.AdjustedBy == null ? null : $"{i.AdjustedBy.nameEn} / {i.AdjustedBy.nameAr}",
                 AdjustedAt = i.AdjustedAt,
-                EffectiveQuantity = i.EffectiveQuantity
+                EffectiveQuantity = i.EffectiveQuantity,
+
+                ApprovedConstructionItemId = i.ApprovedConstructionItemId,
+                ApprovedItemCode = i.ApprovedConstructionItem?.ItemCode,
+                ApprovedNameEn = i.ApprovedConstructionItem?.nameEn,
+                ApprovedNameAr = i.ApprovedConstructionItem?.nameAr,
+                ApprovedUnit = i.ApprovedConstructionItem?.Units?.FirstOrDefault()?.nameEn,
+                SubstitutionReason = i.SubstitutionReason,
+                IsSubstituted = i.ApprovedConstructionItemId.HasValue,
+
+                EffectiveConstructionItemId = i.EffectiveConstructionItemId,
+                EffectiveItemCode = (i.ApprovedConstructionItem ?? i.ConstructionItem)?.ItemCode,
+                EffectiveNameEn = (i.ApprovedConstructionItem ?? i.ConstructionItem)?.nameEn,
+                EffectiveNameAr = (i.ApprovedConstructionItem ?? i.ConstructionItem)?.nameAr,
+                EffectiveUnit = (i.ApprovedConstructionItem ?? i.ConstructionItem)?.Units?.FirstOrDefault()?.nameEn
             });
         }
 
@@ -1929,6 +2079,19 @@ public class EngineerRequestService : IEngineerRequestService
                 NameAr = PickListCell(cells, ListCellRole.Description)?.value,
                 Unit = PickListCell(cells, ListCellRole.Unit)?.value,
 
+                // What the review substituted, read off the same cells.
+                ApprovedItemCode = PickListCell(cells, ListCellRole.Code)?.ApprovedValue,
+                ApprovedNameEn = PickListCell(cells, ListCellRole.Description)?.ApprovedValue,
+                ApprovedNameAr = PickListCell(cells, ListCellRole.Description)?.ApprovedValue,
+                ApprovedUnit = PickListCell(cells, ListCellRole.Unit)?.ApprovedValue,
+                SubstitutionReason = cells.Select(c => c.SubstitutionReason).FirstOrDefault(r => r is not null),
+                IsSubstituted = cells.Any(c => c.ApprovedValue is not null),
+
+                EffectiveItemCode = PickListCell(cells, ListCellRole.Code)?.EffectiveValue,
+                EffectiveNameEn = PickListCell(cells, ListCellRole.Description)?.EffectiveValue,
+                EffectiveNameAr = PickListCell(cells, ListCellRole.Description)?.EffectiveValue,
+                EffectiveUnit = PickListCell(cells, ListCellRole.Unit)?.EffectiveValue,
+
                 RequestedQuantity = requested,
                 // No catalogue item to total a purchase history against.
                 PreviouslyPurchasedQuantity = 0,
@@ -1954,7 +2117,9 @@ public class EngineerRequestService : IEngineerRequestService
                     FieldType = c.DepartmentSpecialField?.SpecialField?.fieldType,
                     Order = c.DepartmentSpecialField?.Order ?? 0,
                     Value = c.value,
-                    IsQuantity = c.Id == quantityCell.Id
+                    IsQuantity = c.Id == quantityCell.Id,
+                    ApprovedValue = c.ApprovedValue,
+                    EffectiveValue = c.EffectiveValue
                 }).ToList()
             });
         }
@@ -1964,6 +2129,7 @@ public class EngineerRequestService : IEngineerRequestService
             ItemCount = items.Count,
             AdjustedCount = items.Count(x => x.ApprovedQuantity.HasValue),
             ExcludedCount = items.Count(x => x.IsExcluded),
+            SubstitutedCount = items.Count(x => x.IsSubstituted),
             Items = items.OrderBy(x => x.ItemSource).ThenBy(x => x.RowIndex ?? 0).ThenBy(x => x.NameEn).ToList()
         };
     }
@@ -2056,9 +2222,29 @@ public class EngineerRequestService : IEngineerRequestService
             .Select(e => (Guid?)e.Id)
             .FirstOrDefaultAsync(cancellationToken);
 
+        // Every catalogue item a review wants to substitute in, checked once rather than per line.
+        var replacementIds = dto.Items
+            .Where(i => i.ReplacementConstructionItemId.HasValue && i.ReplacementConstructionItemId != Guid.Empty)
+            .Select(i => i.ReplacementConstructionItemId!.Value)
+            .Distinct()
+            .ToList();
+
+        var knownReplacements = replacementIds.Count == 0
+            ? new List<Guid>()
+            : await _db.ConstructionItems
+                .Where(c => replacementIds.Contains(c.Id))
+                .Select(c => c.Id)
+                .ToListAsync(cancellationToken);
+
+        var missingReplacements = replacementIds.Except(knownReplacements).ToList();
+        if (missingReplacements.Count > 0)
+            return Error.NotFound("Review.ReplacementItemNotFound",
+                $"Replacement construction item(s) {string.Join(", ", missingReplacements)} do not exist.");
+
         var now = DateTimeHelper.Now;
         var unresolved = new List<Guid>();
         var adjusted = 0;
+        var substituted = 0;
 
         foreach (var decision in dto.Items)
         {
@@ -2066,9 +2252,42 @@ public class EngineerRequestService : IEngineerRequestService
                 return Error.Validation("Review.ReasonRequired",
                     "A reason is required for every item being excluded.");
 
+            // Striking a line off and replacing its material are contradictory instructions, and
+            // silently honouring one of them would hide the other from the requester.
+            var wantsSubstitution = decision.ReplacementConstructionItemId.HasValue
+                                 || (decision.Cells is { Count: > 0 });
+            if (decision.IsExcluded && wantsSubstitution)
+                return Error.Validation("Review.ExcludedAndSubstituted",
+                    "An item cannot be excluded and replaced in the same review — choose one.");
+
             var item = request.SpecialFieldItems?.FirstOrDefault(i => i.Id == decision.ItemId);
             if (item is not null)
             {
+                if (decision.Cells is { Count: > 0 })
+                    return Error.Validation("Review.CellsNotApplicable",
+                        "Cells may only be sent for a list-group line; a catalogue line is replaced with ReplacementConstructionItemId.");
+
+                if (decision.ReplacementConstructionItemId.HasValue)
+                {
+                    var replacement = decision.ReplacementConstructionItemId.Value;
+
+                    // Naming the item already on the line means "undo the substitution".
+                    var newApproved = replacement == Guid.Empty || replacement == item.ConstructionItemId
+                        ? (Guid?)null
+                        : replacement;
+
+                    if (newApproved != item.ApprovedConstructionItemId)
+                    {
+                        if (newApproved.HasValue && string.IsNullOrWhiteSpace(decision.SubstitutionReason))
+                            return Error.Validation("Review.SubstitutionReasonRequired",
+                                "A reason is required when replacing an item with another one.");
+
+                        item.ApprovedConstructionItemId = newApproved;
+                        item.SubstitutionReason = newApproved.HasValue ? decision.SubstitutionReason : null;
+                        substituted++;
+                    }
+                }
+
                 if (decision.ApprovedQuantity.HasValue)
                 {
                     if (decision.ApprovedQuantity.Value < 0)
@@ -2125,10 +2344,56 @@ public class EngineerRequestService : IEngineerRequestService
                     quantityCell.ApprovedQuantity = decision.ApprovedQuantity.Value;
                 }
 
+                // Replacing the material: the reviewer rewrites individual cells of the row — the
+                // item code, the description, the unit. Each cell keeps what was submitted and
+                // carries the substitute beside it.
+                if (decision.Cells is { Count: > 0 })
+                {
+                    var strangers = decision.Cells
+                        .Where(c => rowCells.All(rc => rc.Id != c.CellId))
+                        .Select(c => c.CellId)
+                        .ToList();
+
+                    if (strangers.Count > 0)
+                        return Error.Validation("Review.CellNotOnRow",
+                            $"Cell(s) {string.Join(", ", strangers)} do not belong to the item being reviewed.");
+
+                    var rowChanged = false;
+                    foreach (var cellDecision in decision.Cells)
+                    {
+                        var cell = rowCells.First(rc => rc.Id == cellDecision.CellId);
+
+                        // Blank, or the value already submitted, means "leave it as it was".
+                        var newValue = string.IsNullOrWhiteSpace(cellDecision.Value)
+                                    || cellDecision.Value.Trim() == (cell.value ?? string.Empty).Trim()
+                            ? null
+                            : cellDecision.Value.Trim();
+
+                        if (newValue == cell.ApprovedValue) continue;
+
+                        cell.ApprovedValue = newValue;
+                        rowChanged = true;
+                    }
+
+                    if (rowChanged)
+                    {
+                        if (rowCells.Any(c => c.ApprovedValue is not null)
+                            && string.IsNullOrWhiteSpace(decision.SubstitutionReason))
+                            return Error.Validation("Review.SubstitutionReasonRequired",
+                                "A reason is required when replacing an item with another one.");
+
+                        substituted++;
+                    }
+                }
+
+                // The reason belongs to the row, so it goes on every cell — like ExclusionReason.
+                var rowSubstituted = rowCells.Any(c => c.ApprovedValue is not null);
+
                 foreach (var cell in rowCells)
                 {
                     cell.IsExcluded = decision.IsExcluded;
                     cell.ExclusionReason = decision.IsExcluded ? decision.ExclusionReason : null;
+                    cell.SubstitutionReason = rowSubstituted ? decision.SubstitutionReason : null;
                     cell.AdjustedById = engineerId;
                     cell.AdjustedAt = now;
                 }
@@ -2145,6 +2410,10 @@ public class EngineerRequestService : IEngineerRequestService
                 $"Item(s) {string.Join(", ", unresolved)} are not on this request.");
 
         var excludedCount = dto.Items.Count(i => i.IsExcluded);
+        var tally = $"{adjusted} item(s) reviewed, {excludedCount} excluded"
+                  + (substituted > 0 ? $", {substituted} replaced" : string.Empty)
+                  + ".";
+
         await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
         {
             EngineerRequestId = request.Id,
@@ -2155,8 +2424,8 @@ public class EngineerRequestService : IEngineerRequestService
             ToStageId         = stage.Value.Id,
             ActionType        = WorkflowActivityTypes.ItemsAdjusted,
             Comments          = string.IsNullOrWhiteSpace(dto.Comments)
-                ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
-                : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+                ? tally
+                : $"{dto.Comments} ({tally})"
         }, cancellationToken);
 
         await _db.SaveChangesAsync(cancellationToken);
@@ -2167,6 +2436,11 @@ public class EngineerRequestService : IEngineerRequestService
     /// <summary>
     /// How much of each construction item this project has already received on earlier requests.
     /// Counts confirmed receipts only, and skips the request being reviewed.
+    ///
+    /// Counted against the item that was actually received — where an earlier review substituted
+    /// one material for another, the project received the substitute, so that is what the history
+    /// has to be keyed by. EffectiveConstructionItemId cannot be translated to SQL, so the
+    /// coalesce is written out here.
     /// </summary>
     private async Task<Dictionary<Guid, int>> GetPreviouslyPurchasedAsync(
         Guid? projectId,
@@ -2178,14 +2452,14 @@ public class EngineerRequestService : IEngineerRequestService
             return new Dictionary<Guid, int>();
 
         var rows = await _db.EngineerRequestSpecialFieldItems.AsNoTracking()
-            .Where(i => constructionItemIds.Contains(i.ConstructionItemId)
+            .Where(i => constructionItemIds.Contains(i.ApprovedConstructionItemId ?? i.ConstructionItemId)
                      && i.EngineerRequest != null
                      && i.EngineerRequest.ProjectId == projectId
                      && i.EngineerRequest.Id != excludeRequestId
                      && !i.EngineerRequest.IsDeleted
                      && !i.IsExcluded
                      && i.ReceivedQuantity != null)
-            .GroupBy(i => i.ConstructionItemId)
+            .GroupBy(i => i.ApprovedConstructionItemId ?? i.ConstructionItemId)
             .Select(g => new { ConstructionItemId = g.Key, Total = g.Sum(i => i.ReceivedQuantity ?? 0) })
             .ToListAsync(cancellationToken);
 

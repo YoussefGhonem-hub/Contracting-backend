@@ -1,5 +1,8 @@
+using Contracting.Domain.Entities.business;
+using Contracting.Infrustructure.Inteface.business;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.BusinessDtos.EngineerRequestDto;
+using Contracting.Shared.BusinessDtos.RequestWorkflowDtos;
 using Contracting.Shared.BusinessDtos.PurchaseRequestDto;
 using Contracting.Shared.Constants;
 using Contracting.Shared.Dtos.MasterDtos.EngineerDto;
@@ -25,12 +28,18 @@ public class GetPublicRequestReportQueryHandler : IRequestHandler<GetPublicReque
     private readonly ApplicationDbContext _db;
     private readonly IMapper _mapper;
     private readonly IStorageService _s3;
+    private readonly IRequestWorkflowEngine _workflow;
 
-    public GetPublicRequestReportQueryHandler(ApplicationDbContext db, IMapper mapper, IStorageService s3)
+    public GetPublicRequestReportQueryHandler(
+        ApplicationDbContext db,
+        IMapper mapper,
+        IStorageService s3,
+        IRequestWorkflowEngine workflow)
     {
         _db = db;
         _mapper = mapper;
         _s3 = s3;
+        _workflow = workflow;
     }
 
     public async Task<ErrorOr<GetPublicEngineerRequestReportDto>> Handle(GetPublicRequestReportQuery query, CancellationToken cancellationToken)
@@ -60,6 +69,11 @@ public class GetPublicRequestReportQueryHandler : IRequestHandler<GetPublicReque
             .Include(r => r.SpecialFieldItems)
                 .ThenInclude(i => i.ConstructionItem)
                     .ThenInclude(c => c.Units)
+            // The substitute a review named, when it replaced the material: the report has to
+            // print what will actually be delivered, not only what was asked for.
+            .Include(r => r.SpecialFieldItems)
+                .ThenInclude(i => i.ApprovedConstructionItem)
+                    .ThenInclude(c => c!.Units)
             .Include(r => r.SpecialFieldListItems)
                 .ThenInclude(i => i.DepartmentSpecialField)
                     .ThenInclude(psf => psf.SpecialField)
@@ -119,8 +133,45 @@ public class GetPublicRequestReportQueryHandler : IRequestHandler<GetPublicReque
             report.Approver = BuildSignatory(request.assignTo, request.ModifiedDate, decision);
         }
 
+        report.Workflow = await BuildWorkflowStateAsync(request, cancellationToken);
+
         await AttachSignatureUrlsAsync(report, cancellationToken);
         return report;
+    }
+
+    /// <summary>
+    /// The request's stage state, so the printable report can show the review trail — which
+    /// department holds it now, which stages have passed and who passed them — instead of a bare
+    /// status name. Requests with no workflow come back with <c>HasWorkflow = false</c>.
+    ///
+    /// The action flags are stripped: <see cref="IRequestWorkflowEngine.GetStateAsync"/> answers
+    /// them for the signed-in caller, and this endpoint is anonymous. Leaving them in would have
+    /// the report claim a reader may approve or adjust items — and a stale bearer token on an
+    /// anonymous route would make the answer differ per reader for no good reason.
+    /// </summary>
+    private async Task<RequestWorkflowStateDto> BuildWorkflowStateAsync(
+        Domain.Entities.business.EngineerRequest request, CancellationToken cancellationToken)
+    {
+        var history = (request.EngineerRequestActivites ?? new List<EngineerRequestActivite>())
+            .Select(a => new WorkflowStagePass(
+                a.FromStageId,
+                a.ToStageId,
+                a.ActionType,
+                a.EngineerId,
+                a.Engineer == null ? null : $"{a.Engineer.nameEn} / {a.Engineer.nameAr}",
+                a.CreatedDate,
+                a.Comments));
+
+        var state = await _workflow.GetStateAsync(request, history, cancellationToken);
+
+        state.CanApprove = false;
+        state.CanReject = false;
+        state.CanReturn = false;
+        state.CanRequestInfo = false;
+        state.CanAdjustItems = false;
+        state.BlockedReason = null;
+
+        return state;
     }
 
     private static bool StatusMatches(MasterStatus status, string[] keywords)

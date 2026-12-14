@@ -5,6 +5,7 @@ using Microsoft.Extensions.Localization;
 using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
+using Storage.AWS3.Models;
 
 namespace Contracting.API.Middleware;
 
@@ -32,20 +33,35 @@ public class ExceptionMiddleware
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Unhandled exception");
-            await LogExceptionAsync(db, context, ex);
+            // A storage failure is not a bug in the request the user made — it is the file
+            // transfer itself failing, and retrying the same request can succeed. Answering 503
+            // with a message that says so lets the client offer "try again" instead of showing the
+            // generic error that a 500 gets, which tells the user nothing and is indistinguishable
+            // from a broken endpoint.
+            var isUploadFailure = ex is StorageUploadException;
+            var statusCode = isUploadFailure
+                ? (int)HttpStatusCode.ServiceUnavailable
+                : (int)HttpStatusCode.InternalServerError;
+
+            _logger.LogError(ex, "Unhandled exception on {Method} {Path}", context.Request.Method, context.Request.Path);
+            await LogExceptionAsync(db, context, ex, statusCode);
 
             if (!context.Response.HasStarted)
             {
-                context.Response.StatusCode = (int)HttpStatusCode.InternalServerError;
+                context.Response.StatusCode = statusCode;
                 context.Response.ContentType = "application/json";
+
+                var message = isUploadFailure
+                    ? "The file could not be uploaded. Please check your connection and try again."
+                    : _localizer[SharedResourcesKeys.GlobalException].Value;
 
                 object problem;
                 if (_env.IsDevelopment())
                 {
                     problem = new
                     {
-                        message = _localizer[SharedResourcesKeys.GlobalException].Value,
+                        message,
+                        code = isUploadFailure ? "Storage.UploadFailed" : null,
                         error = ex.Message,
                         type = ex.GetType().FullName,
                         inner = ex.InnerException?.Message,
@@ -54,7 +70,9 @@ public class ExceptionMiddleware
                 }
                 else
                 {
-                    problem = new { message = _localizer[SharedResourcesKeys.GlobalException].Value };
+                    problem = isUploadFailure
+                        ? new { message, code = "Storage.UploadFailed" }
+                        : (object)new { message };
                 }
 
                 await context.Response.WriteAsync(JsonSerializer.Serialize(problem));
@@ -62,7 +80,7 @@ public class ExceptionMiddleware
         }
     }
 
-    private async Task LogExceptionAsync(ApplicationDbContext db, HttpContext context, Exception ex)
+    private async Task LogExceptionAsync(ApplicationDbContext db, HttpContext context, Exception ex, int statusCode)
     {
         try
         {
@@ -79,7 +97,7 @@ public class ExceptionMiddleware
                 UserAgent = context.Request.Headers.UserAgent.ToString(),
                 IpAddress = context.Connection.RemoteIpAddress?.ToString(),
                 UserId = context.User?.FindFirst("sub")?.Value ?? context.User?.FindFirst("nameid")?.Value,
-                StatusCode = (int)HttpStatusCode.InternalServerError
+                StatusCode = statusCode
             };
 
             db.ExceptionLogs.Add(exceptionLog);

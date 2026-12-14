@@ -33,6 +33,18 @@ namespace Contracting.Domain.Entities.business
         /// <summary>Why the item was excluded — required when <see cref="IsExcluded"/> is set.</summary>
         public string? ExclusionReason { get; set; }
 
+        /// <summary>
+        /// The catalogue item a review put in this line's place, when the reviewer substitutes one
+        /// material for another. Null = not substituted, so <see cref="ConstructionItemId"/>
+        /// stands. The requested item is never overwritten, for the same reason
+        /// <see cref="ApprovedQuantity"/> sits beside <see cref="Quantity"/>.
+        /// </summary>
+        public Guid? ApprovedConstructionItemId { get; set; }
+        public ConstructionItem? ApprovedConstructionItem { get; set; }
+
+        /// <summary>Why the material was substituted.</summary>
+        public string? SubstitutionReason { get; set; }
+
         public Guid? AdjustedById { get; set; }
         public Engineer? AdjustedBy { get; set; }
         public DateTimeOffset? AdjustedAt { get; set; }
@@ -42,5 +54,11 @@ namespace Contracting.Domain.Entities.business
         /// caller that reads only this number cannot order something a review struck off.
         /// </summary>
         public int EffectiveQuantity => IsExcluded ? 0 : ApprovedQuantity ?? Quantity;
+
+        /// <summary>
+        /// The catalogue item everything downstream should order: the substitute when a review
+        /// named one, otherwise what was requested.
+        /// </summary>
+        public Guid EffectiveConstructionItemId => ApprovedConstructionItemId ?? ConstructionItemId;
     }
 }

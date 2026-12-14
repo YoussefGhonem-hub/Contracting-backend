@@ -28,6 +28,47 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
 
         /// <summary>Required when <see cref="IsExcluded"/> is true.</summary>
         public string? ExclusionReason { get; set; }
+
+        // ── Substituting one material for another ────────────────────────────
+        //
+        // A reviewer may decide the line should be a different material, not merely a smaller
+        // quantity of the same one. Both fields below leave what the requester submitted intact
+        // and record the substitution beside it, exactly as ApprovedQuantity does.
+
+        /// <summary>
+        /// For a catalogue (picker) line: the construction item to order in place of the one
+        /// requested. Null leaves the requested item standing. Must be an item that exists and is
+        /// not deleted; passing the item already on the line is accepted and clears any previous
+        /// substitution.
+        /// </summary>
+        public Guid? ReplacementConstructionItemId { get; set; }
+
+        /// <summary>
+        /// For a list-group line: new values for individual cells of the row — the item code, the
+        /// description, the unit. Only the cells named here change; the rest stay as submitted.
+        /// Every CellId must belong to this same row. Ignored for catalogue lines.
+        /// </summary>
+        public List<ReviewRequestCellDto>? Cells { get; set; }
+
+        /// <summary>
+        /// Why the material was substituted. Required whenever
+        /// <see cref="ReplacementConstructionItemId"/> or <see cref="Cells"/> actually changes
+        /// something, so the requester can see the reason alongside the change.
+        /// </summary>
+        public string? SubstitutionReason { get; set; }
+    }
+
+    /// <summary>One cell of a list row that a review is rewriting.</summary>
+    public class ReviewRequestCellDto
+    {
+        /// <summary>The cell's id, as <see cref="RequestItemCellDto.CellId"/> returned it.</summary>
+        public Guid CellId { get; set; }
+
+        /// <summary>
+        /// The value to put in the cell's place. Null or empty clears the substitution and lets
+        /// what the requester submitted stand again.
+        /// </summary>
+        public string? Value { get; set; }
     }
 
     /// <summary>
@@ -96,6 +137,41 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
 
         /// <summary>What downstream stages and goods receipt work from.</summary>
         public int EffectiveQuantity { get; set; }
+
+        // ── Substitution, when a review replaced the material ────────────────
+        //
+        // The fields above describe what was asked for; these describe what the review put in its
+        // place. All null when nothing was substituted. For a list-group line the detail is in
+        // Cells (ApprovedValue / EffectiveValue per cell) and the three Approved* fields below are
+        // the same best-effort read of the code / description / unit layout as ItemCode and
+        // friends above.
+
+        /// <summary>Catalogue lines only: the item the review ordered instead.</summary>
+        public Guid? ApprovedConstructionItemId { get; set; }
+
+        public string? ApprovedItemCode { get; set; }
+        public string? ApprovedNameEn { get; set; }
+        public string? ApprovedNameAr { get; set; }
+        public string? ApprovedUnit { get; set; }
+
+        /// <summary>Why the material was substituted.</summary>
+        public string? SubstitutionReason { get; set; }
+
+        /// <summary>True when this line's material was replaced by the review.</summary>
+        public bool IsSubstituted { get; set; }
+
+        /// <summary>
+        /// What everything downstream should order — the substitute when there is one, otherwise
+        /// the requested item. Catalogue lines only; null for list-group lines, whose identity is
+        /// spread across <see cref="Cells"/>.
+        /// </summary>
+        public Guid? EffectiveConstructionItemId { get; set; }
+
+        /// <summary>The code / description / unit after the substitution is applied.</summary>
+        public string? EffectiveItemCode { get; set; }
+        public string? EffectiveNameEn { get; set; }
+        public string? EffectiveNameAr { get; set; }
+        public string? EffectiveUnit { get; set; }
     }
 
     /// <summary>One cell of a repeatable list row — the field it belongs to and the value entered.</summary>
@@ -112,6 +188,18 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public string? Value { get; set; }
         /// <summary>True for the cell the review and goods receipt write quantities against.</summary>
         public bool IsQuantity { get; set; }
+
+        /// <summary>
+        /// What a review put in this cell's place, or null when it was not substituted.
+        /// <see cref="Value"/> always stays as submitted.
+        /// </summary>
+        public string? ApprovedValue { get; set; }
+
+        /// <summary>
+        /// The value to act on: <see cref="ApprovedValue"/> when the cell was substituted,
+        /// otherwise <see cref="Value"/>.
+        /// </summary>
+        public string? EffectiveValue { get; set; }
     }
 
     public class RequestItemReviewSummaryDto
@@ -119,6 +207,8 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public int ItemCount { get; set; }
         public int AdjustedCount { get; set; }
         public int ExcludedCount { get; set; }
+        /// <summary>How many lines had their material replaced by the review.</summary>
+        public int SubstitutedCount { get; set; }
         public List<RequestItemReviewContextDto> Items { get; set; } = new();
     }
 
