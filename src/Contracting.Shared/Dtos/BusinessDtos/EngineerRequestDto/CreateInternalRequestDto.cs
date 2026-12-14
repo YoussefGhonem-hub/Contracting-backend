@@ -24,5 +24,27 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
         public string? Descreption { get; set; }
         public string? Notes { get; set; }
         public ICollection<IFormFile>? Attachments { get; set; }
+
+        // ── Special fields ───────────────────────────────────────────────────
+        // The department an internal request is raised to may have special fields configured
+        // (HR's hiring details, Purchasing's materials list, …). They are filled in on the same
+        // screen and sent here, exactly as they are on a site engineer's request — same three
+        // collections, same shape — so the client reuses its existing form.
+        //
+        // All three are optional. Every DepartmentSpecialFieldId sent must belong to
+        // <see cref="DepartmentId"/>: these are that department's fields, and accepting another
+        // department's would store data no screen will ever show.
+
+        /// <summary>Plain single-value fields (text, number, date, ConstructionItem picker).</summary>
+        public List<CreateEngineerRequestSpecialFieldValueDto>? SpecialFieldValues { get; set; } = new();
+
+        /// <summary>Catalogue item + quantity lines, for fields configured as an item picker.</summary>
+        public List<CreateEngineerRequestSpecialFieldItemDto>? SpecialFieldItems { get; set; } = new();
+
+        /// <summary>
+        /// Repeatable rows for list-group fields — one entry per cell, grouped by
+        /// <c>RowIndex</c>. This is what every department configured today actually uses.
+        /// </summary>
+        public List<CreateEngineerRequestSpecialFieldListItemDto>? SpecialFieldListItems { get; set; } = new();
     }
 }

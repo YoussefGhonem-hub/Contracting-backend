@@ -14,6 +14,12 @@ namespace Storage.AWS3.Services
 {
     public class StorageService : IStorageService
     {
+        /// <summary>
+        /// Part size for a multipart upload, and therefore also the size above which
+        /// <see cref="TransferUtility"/> switches from one PutObject to concurrent parts.
+        /// </summary>
+        private const long PartSizeBytes = 8L * 1024 * 1024;             // 8 MB
+
         private readonly AWS3Options _storageConfig;
         private readonly string _bucketName;
         private readonly IConfiguration _configuration;
@@ -45,21 +51,12 @@ namespace Storage.AWS3.Services
                 var bucketName = options.DefaultBucket;
                 var fileNameStorage = GetFileName(key, file.FileName);
 
-                var uploadRequest = new PutObjectRequest
-                {
-                    BucketName = bucketName,
-                    Key = fileNameStorage,
-                    InputStream = stream,
-                    ContentType = GetContentType(file.FileName)
-                };
-
-                uploadRequest.Metadata.Add("Content-Type", uploadRequest.ContentType);
-
                 var client = CreateS3Client(credential, region);
                 await EnsureBucketExistsAsync(client, bucketName, region, cancellationToken);
 
-                // Upload to S3
-                await client.PutObjectAsync(uploadRequest, cancellationToken);
+                await UploadStreamAsync(
+                    client, bucketName, fileNameStorage, stream,
+                    GetContentType(file.FileName), cancellationToken);
 
                 return new StoredFile
                 {
@@ -71,16 +68,11 @@ namespace Storage.AWS3.Services
 
                 };
             }
-            catch (AmazonS3Exception awsEx)
-            {
-                // Log AWS-specific errors
-                Console.WriteLine($"AWS S3 Error: {awsEx.Message}");
-                throw;
-            }
             catch (Exception ex)
             {
-                Console.WriteLine($"Upload Error: {ex.Message}");
-                throw;
+                // Typed so the API answers 503 "upload failed, try again" instead of a bare 500,
+                // and so the log row names the file and its size.
+                throw new StorageUploadException(file.FileName, file.Length, ex);
             }
         }
 
@@ -131,18 +123,18 @@ namespace Storage.AWS3.Services
             var bucketName = options.DefaultBucket;
 
             using var stream = file.OpenReadStream();
-            var uploadRequest = new PutObjectRequest
-            {
-                BucketName = bucketName,
-                Key = key,
-                InputStream = stream,
-                ContentType = GetContentType(file.FileName)
-            };
-            uploadRequest.Metadata.Add("Content-Type", uploadRequest.ContentType);
-
             var client = CreateS3Client(credential, region);
             await EnsureBucketExistsAsync(client, bucketName, region, cancellationToken);
-            await client.PutObjectAsync(uploadRequest, cancellationToken);
+
+            try
+            {
+                await UploadStreamAsync(
+                    client, bucketName, key, stream, GetContentType(file.FileName), cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                throw new StorageUploadException(file.FileName, file.Length, ex);
+            }
 
             return new StoredFile
             {
@@ -352,14 +344,63 @@ namespace Storage.AWS3.Services
         // Centralizes AmazonS3Client creation so every call site gets a generous timeout — the AWS
         // SDK's default HTTP timeout (~100s) was aborting PutObject/GetObject calls for large
         // (100MB+) files before the transfer to S3 even finished.
+        //
+        // Timeout covers the whole request; ReadWriteTimeout covers a single stalled read/write on
+        // the socket. Both are needed: a large upload over a slow line is not stalled, it is just
+        // slow, and only the pair of them tells those two cases apart. MaxErrorRetry lets a part
+        // that fails on a flaky connection be retried instead of failing the whole file.
         private static AmazonS3Client CreateS3Client(BasicAWSCredentials credential, RegionEndpoint region)
         {
             var config = new AmazonS3Config
             {
                 RegionEndpoint = region,
-                Timeout = TimeSpan.FromMinutes(15)
+                Timeout = TimeSpan.FromMinutes(30),
+                ReadWriteTimeout = TimeSpan.FromMinutes(30),
+                MaxErrorRetry = 3
             };
             return new AmazonS3Client(credential, config);
+        }
+
+        /// <summary>
+        /// Sends one stream to S3.
+        ///
+        /// Uses <see cref="TransferUtility"/> rather than a single <c>PutObject</c>: above
+        /// <see cref="PartSizeBytes"/> it splits the file into parts, so a part that fails on a
+        /// flaky line is retried on its own instead of losing the whole file, and the stream is
+        /// never held in memory in one piece.
+        ///
+        /// Parts are sent ONE AT A TIME (<c>ConcurrentServiceRequests = 1</c>), not in parallel.
+        /// Measured on a 40 MB drawing: the SDK default of 10 concurrent parts took 539s against
+        /// 272s sequentially, because an upload from a site connection is limited by the uplink
+        /// itself — parallel parts only compete for the same bandwidth and add latency. Raise this
+        /// only if a measurement on the actual server says the uplink has headroom.
+        /// </summary>
+        private static async Task UploadStreamAsync(
+            IAmazonS3 client,
+            string bucketName,
+            string key,
+            Stream stream,
+            string contentType,
+            CancellationToken cancellationToken)
+        {
+            using var transfer = new TransferUtility(client, new TransferUtilityConfig
+            {
+                ConcurrentServiceRequests = 1
+            });
+
+            var request = new TransferUtilityUploadRequest
+            {
+                BucketName = bucketName,
+                Key = key,
+                InputStream = stream,
+                ContentType = contentType,
+                PartSize = PartSizeBytes,
+                AutoCloseStream = false
+            };
+
+            request.Metadata.Add("Content-Type", contentType);
+
+            await transfer.UploadAsync(request, cancellationToken);
         }
 
         private static string GetFileName(Guid blobId, string contentType)

@@ -40,8 +40,11 @@ builder.WebHost.ConfigureKestrel(serverOptions =>
     serverOptions.Limits.MaxRequestBodySize = MaxUploadBytes;
     serverOptions.Limits.MinRequestBodyDataRate = null;
     serverOptions.Limits.MinResponseDataRate = null;
-    serverOptions.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(15);
-    serverOptions.Limits.RequestHeadersTimeout = TimeSpan.FromMinutes(2);
+    // A CAD drawing uploaded over a site connection can hold the connection open for a long
+    // time: the request is not finished until the file has also reached S3. Raised from 15 to 30
+    // minutes to stay above the ANCM request timeout in web.config rather than cutting in first.
+    serverOptions.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(30);
+    serverOptions.Limits.RequestHeadersTimeout = TimeSpan.FromMinutes(5);
 });
 
 builder.Services.Configure<FormOptions>(options =>

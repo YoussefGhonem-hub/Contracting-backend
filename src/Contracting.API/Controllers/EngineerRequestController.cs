@@ -348,9 +348,19 @@ namespace Contracting.API.Controllers
             if (branchId.HasValue)
                 query = query.Where(d => d.BranchId == branchId.Value);
 
+            // hasSpecialFields tells the client which departments need the extra form on the
+            // internal-request screen, so it can fetch the definitions from
+            // GET /api/Department/{id}/special-fields for those alone instead of asking for every
+            // department in the branch.
             var departments = await query
                 .OrderBy(d => d.nameEn)
-                .Select(d => new { d.Id, d.nameEn, d.nameAr })
+                .Select(d => new
+                {
+                    d.Id,
+                    d.nameEn,
+                    d.nameAr,
+                    hasSpecialFields = _db.DepartmentSpecialFields.Any(dsf => dsf.DepartmentId == d.Id)
+                })
                 .ToListAsync();
 
             return Ok(departments);
