@@ -31,10 +31,25 @@ namespace Contracting.Shared.Constants
         /// </summary>
         public const string MissingInfo = "missing_info";
 
+        /// <summary>
+        /// Put a request that has already finished its workflow back onto a review stage, so its
+        /// line items can be adjusted and approved again. Requires a comment saying why.
+        ///
+        /// The case this exists for: a review stage cuts a quantity, the workflow completes, the
+        /// goods are received against the reduced figure, and the site then needs the rest. The
+        /// approved quantity can only be changed by a stage that allows item adjustment, and once
+        /// the workflow is over there is no such stage left — the request is finished with no way
+        /// back into review. Reopening is that way back.
+        ///
+        /// Unlike <see cref="Return"/>, which moves a request between stages it is currently
+        /// sitting at, this one applies only when the request is NOT at a stage any more.
+        /// </summary>
+        public const string Reopen = "reopen";
+
         /// <summary>Accepted spellings of <see cref="MissingInfo"/>, matching the other request types' actions.</summary>
         private static readonly string[] MissingInfoAliases = { MissingInfo, "missinginfo", "needs_update" };
 
-        public static readonly string[] All = { Approve, Return, Reject, MissingInfo };
+        public static readonly string[] All = { Approve, Return, Reject, MissingInfo, Reopen };
 
         public static bool IsWorkflowAction(string? actionType)
             => actionType is not null
@@ -64,6 +79,23 @@ namespace Contracting.Shared.Constants
         public const string InfoProvided = "InfoProvided";
         public const string WorkflowStarted = "WorkflowStarted";
         public const string WorkflowCompleted = "WorkflowCompleted";
+        /// <summary>A review stage cut quantities, excluded lines or substituted materials.</summary>
         public const string ItemsAdjusted = "ItemsAdjusted";
+
+        /// <summary>
+        /// The department holding a finished request corrected line items itself, without
+        /// reopening — its own earlier cut, not a review stage's.
+        /// </summary>
+        public const string ItemsCorrectedByDepartment = "ItemsCorrectedByDepartment";
+        /// <summary>A completed request was put back onto a review stage.</summary>
+        public const string WorkflowReopened = "WorkflowReopened";
+
+        /// <summary>
+        /// A stage was passed over because it does not apply to this request: it reviews only
+        /// requesters of particular partners, and this requester is not one of them. Written with
+        /// the skipped stage as <c>ToStageId</c> and the reason in <c>Comments</c>, so the
+        /// timeline shows the jump instead of leaving a gap nobody can account for.
+        /// </summary>
+        public const string StageSkipped = "StageSkipped";
     }
 }

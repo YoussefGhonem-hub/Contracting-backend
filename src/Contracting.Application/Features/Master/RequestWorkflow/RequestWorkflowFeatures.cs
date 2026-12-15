@@ -145,7 +145,18 @@ namespace Contracting.Application.Features.Master.RequestWorkflow
         public RequestWorkflowStageInputValidator()
         {
             RuleFor(x => x.Sequence).GreaterThan(0).WithMessage("Stage sequence starts at 1.");
-            RuleFor(x => x.DepartmentId).NotEmpty().WithMessage("Each stage needs a department.");
+
+            // A Fixed stage has nothing but its department to go on. A stage routed by the
+            // requester's partner may leave it empty: that makes the stage partner-only, and a
+            // requester the routing does not cover skips it. The service checks the rest — that
+            // the workflow still has at least one stage everybody reaches, and that a
+            // partner-only stage actually has partners routed to it.
+            RuleFor(x => x.DepartmentId)
+                .NotEmpty()
+                .When(x => StageRoutingModes.Normalize(x.RoutingMode) != StageRoutingModes.ByRequesterPartner)
+                .WithMessage("Each stage needs a department. Only a stage routed by the requester's "
+                           + "partner may leave it empty.");
+
             RuleFor(x => x.StatusId).NotEmpty().WithMessage("Each stage needs a status.");
             RuleFor(x => x.NameEn).MaximumLength(200);
             RuleFor(x => x.NameAr).MaximumLength(200);

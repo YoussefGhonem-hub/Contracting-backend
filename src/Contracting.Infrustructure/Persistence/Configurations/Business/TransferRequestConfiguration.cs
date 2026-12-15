@@ -12,7 +12,8 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
             builder.Property(r => r.RequestNumber).HasMaxLength(50);
             builder.Property(r => r.SourceWarehouse).HasMaxLength(500);
             builder.Property(r => r.DestinationWarehouse).HasMaxLength(500);
-            builder.Property(r => r.Notes).HasMaxLength(1000);
+            // Free text, same reasoning as EngineerRequest.Descreption.
+            builder.Property(r => r.Notes).HasColumnType("nvarchar(max)");
 
             builder.HasOne(r => r.Status)
                    .WithMany()

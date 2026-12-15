@@ -288,7 +288,7 @@ namespace Contracting.Infrustructure.Features
             // Route departments go into the same lookup as the stage departments: the config
             // screen names both, and "department has no members" is just as worth warning about
             // for a partner destination as for a fixed one.
-            var departmentIds = stages.Select(s => s.DepartmentId)
+            var departmentIds = stages.Where(s => s.DepartmentId.HasValue).Select(s => s.DepartmentId!.Value)
                 .Concat(allRoutes.Select(r => r.DepartmentId))
                 .Distinct()
                 .ToList();
@@ -345,7 +345,7 @@ namespace Contracting.Infrustructure.Features
                 InFlightCount = await GetInFlightCountAsync(workflow.Id, cancellationToken),
                 Stages = stages.Select(s =>
                 {
-                    var dept = departments.FirstOrDefault(d => d.Id == s.DepartmentId);
+                    var dept = departments.FirstOrDefault(d => d.Id == (s.DepartmentId ?? Guid.Empty));
                     var status = statuses.FirstOrDefault(st => st.Id == s.StatusId);
                     return new GetRequestWorkflowStageDto
                     {
@@ -403,7 +403,11 @@ namespace Contracting.Infrustructure.Features
                             })
                             .OrderBy(r => r.PartnerNameEn)
                             .ToList(),
-                        DepartmentHasNoMembers = !populated.Contains(s.DepartmentId)
+                        // A partner-only stage has no department of its own, so there is nothing
+                        // to warn about — the warning for its partner destinations is per route.
+                        DepartmentHasNoMembers = s.DepartmentId.HasValue
+                                                 && !populated.Contains(s.DepartmentId.Value),
+                        IsPartnerOnly = !s.DepartmentId.HasValue
                     };
                 }).ToList()
             };
@@ -482,9 +486,34 @@ namespace Contracting.Infrustructure.Features
                 return Error.Validation("Workflow.FinalStageMustBeLast",
                     "The final stage must be the last one in the sequence.");
 
-            var departmentIds = stages.Select(s => s.DepartmentId).Distinct().ToList();
-            if (departmentIds.Any(id => id == Guid.Empty))
-                return Error.Validation("Workflow.DepartmentRequired", "Every stage needs a department.");
+            // A Fixed stage has nothing but its department to go on, so it still needs one. A
+            // partner-routed stage may leave it out: that declares the stage partner-only, and
+            // requesters whose partner is not routed to it skip it.
+            var missingDepartment = stages.FirstOrDefault(s =>
+                (s.DepartmentId is null || s.DepartmentId == Guid.Empty)
+                && StageRoutingModes.Normalize(s.RoutingMode) != StageRoutingModes.ByRequesterPartner);
+
+            if (missingDepartment is not null)
+                return Error.Validation("Workflow.DepartmentRequired",
+                    $"Stage {missingDepartment.Sequence} needs a department. Only a stage routed by "
+                    + "the requester's partner may leave it empty, and then it is skipped for anyone "
+                    + "that partner routing does not cover.");
+
+            // Somebody has to be able to review every request. A workflow made entirely of
+            // partner-only stages would leave a requester with no partner nowhere to go, so the
+            // request would quietly bypass its whole review gate.
+            var alwaysResolves = stages.Any(s =>
+                s.DepartmentId is not null && s.DepartmentId != Guid.Empty);
+
+            if (!alwaysResolves)
+                return Error.Validation("Workflow.AllStagesSkippable",
+                    "Every stage in this workflow is partner-only, so a requester with no partner would "
+                    + "have no stage at all. At least one stage must have a department of its own.");
+
+            var departmentIds = stages
+                .Where(s => s.DepartmentId is not null && s.DepartmentId != Guid.Empty)
+                .Select(s => s.DepartmentId!.Value)
+                .Distinct().ToList();
 
             var foundDepartments = await _db.Departmentes.AsNoTracking()
                 .Where(d => departmentIds.Contains(d.Id))
@@ -544,6 +573,18 @@ namespace Contracting.Infrustructure.Features
                 .ToList();
 
             if (routedStages.Count == 0) return null;
+
+            // A stage with no department of its own and no partner routed to it reviews nobody at
+            // all — every request would skip it. That is a half-finished configuration, not an
+            // intent, so it is refused rather than saved as a step that does nothing.
+            var emptyPartnerOnly = routedStages.FirstOrDefault(s =>
+                (s.DepartmentId is null || s.DepartmentId == Guid.Empty)
+                && (s.PartnerRoutes is null || s.PartnerRoutes.Count == 0));
+
+            if (emptyPartnerOnly is not null)
+                return Error.Validation("Workflow.PartnerOnlyStageNeedsRoutes",
+                    $"Stage {emptyPartnerOnly.Sequence} has no department and no partner routed to it, "
+                    + "so every request would skip it. Give it a department, or add at least one partner.");
 
             var routes = routedStages.SelectMany(s => s.PartnerRoutes ?? new()).ToList();
             if (routes.Count == 0) return null;
@@ -612,7 +653,9 @@ namespace Contracting.Infrustructure.Features
                     return new RequestWorkflowStage
                     {
                         Sequence = s.Sequence,
-                        DepartmentId = s.DepartmentId,
+                        // Null only on a partner-routed stage — validation guarantees it — and
+                        // that is what makes the stage partner-only.
+                        DepartmentId = s.DepartmentId == Guid.Empty ? null : s.DepartmentId,
                         StatusId = s.StatusId,
                         NameEn = s.NameEn,
                         NameAr = s.NameAr,

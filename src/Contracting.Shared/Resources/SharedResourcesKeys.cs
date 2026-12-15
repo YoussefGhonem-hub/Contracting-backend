@@ -187,6 +187,7 @@
         public const string LocationRequired = "LocationRequired";
         public const string DescriptionRequired = "DescriptionRequired";
         public const string DescriptionMaxLength = "DescriptionMaxLength";
+        public const string TitleMaxLength = "TitleMaxLength";
 
         // Pagination validation
         public const string PageIndexMustBeGreaterThanZero = "PageIndexMustBeGreaterThanZero";

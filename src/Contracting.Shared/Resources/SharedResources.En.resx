@@ -315,6 +315,9 @@
   <data name="DescriptionMaxLength" xml:space="preserve">
     <value>Description cannot exceed {0} characters</value>
   </data>
+  <data name="TitleMaxLength" xml:space="preserve">
+    <value>Title cannot exceed {0} characters</value>
+  </data>
   <data name="PageIndexMustBeGreaterThanZero" xml:space="preserve">
     <value>Page index must be greater than 0</value>
   </data>

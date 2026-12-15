@@ -184,7 +184,10 @@ namespace Contracting.API.Controllers
         }
 
         // Apply a Cost Control / Finance review: cut approved quantities and exclude undocumented
-        // lines. Only allowed while the request sits at a stage configured with canAdjustItems.
+        // lines. Two ways in, both reported by the workflow state's canAdjustItems:
+        //   • the request sits at a stage configured with canAdjustItems — a review;
+        //   • the workflow has finished and the caller holds it in its own department — a
+        //     correction, limited to rows that department adjusted itself (isDepartmentCorrection).
         [HttpPost("{requestId:guid}/items/review")]
         [Consumes("application/json")]
         public async Task<IActionResult> ReviewItems(Guid requestId, [FromBody] ReviewRequestItemsDto dto)

@@ -223,8 +223,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<string>("Descreption")
-                        .HasMaxLength(500)
-                        .HasColumnType("nvarchar(500)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid?>("EngineerId")
                         .HasColumnType("uniqueidentifier");
@@ -315,8 +314,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("nvarchar(2000)");
 
                     b.Property<string>("Comments")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
@@ -473,8 +471,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("datetimeoffset");
 
                     b.Property<string>("note")
-                        .HasMaxLength(2000)
-                        .HasColumnType("nvarchar(2000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.HasKey("Id");
 
@@ -632,8 +629,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("nvarchar(500)");
 
                     b.Property<string>("value")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.HasKey("Id");
 
@@ -682,8 +678,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("datetimeoffset");
 
                     b.Property<string>("value")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.HasKey("Id");
 
@@ -1223,8 +1218,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("datetimeoffset");
 
                     b.Property<string>("Notes")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid?>("OriginDepartmentId")
                         .HasColumnType("uniqueidentifier");
@@ -1287,8 +1281,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("nvarchar(100)");
 
                     b.Property<string>("Comments")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
@@ -1474,8 +1467,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("nvarchar(100)");
 
                     b.Property<string>("Comments")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
@@ -1637,6 +1629,10 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<bool>("IsExcluded")
                         .HasColumnType("bit");
 
+                    b.Property<string>("ItemCode")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
                     b.Property<string>("JobTitle")
                         .HasMaxLength(300)
                         .HasColumnType("nvarchar(300)");
@@ -1715,8 +1711,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("datetimeoffset");
 
                     b.Property<string>("Notes")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid?>("OriginDepartmentId")
                         .HasColumnType("uniqueidentifier");
@@ -1917,8 +1912,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasDefaultValue(false);
 
                     b.Property<string>("Notes")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid?>("OriginDepartmentId")
                         .HasColumnType("uniqueidentifier");
@@ -1982,8 +1976,7 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("nvarchar(100)");
 
                     b.Property<string>("Comments")
-                        .HasMaxLength(1000)
-                        .HasColumnType("nvarchar(1000)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
@@ -4550,7 +4543,7 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<DateTimeOffset?>("DeletedDate")
                         .HasColumnType("datetimeoffset");
 
-                    b.Property<Guid>("DepartmentId")
+                    b.Property<Guid?>("DepartmentId")
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<bool>("IsDeleted")
@@ -6166,8 +6159,7 @@ namespace Contracting.Infrustructure.Migrations
                     b.HasOne("Contracting.Domain.Entities.master.Department", "Department")
                         .WithMany()
                         .HasForeignKey("DepartmentId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("Contracting.Domain.Entities.master.RequestWorkflow", "RequestWorkflow")
                         .WithMany("Stages")

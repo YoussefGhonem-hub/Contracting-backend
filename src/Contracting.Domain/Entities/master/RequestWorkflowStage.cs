@@ -20,12 +20,21 @@ namespace Contracting.Domain.Entities.master
         /// moves the request into the next stage's department, which is what puts it in that
         /// department's queue.
         ///
-        /// Under <see cref="StageRoutingModes.ByRequesterPartner"/> this stays required and becomes
-        /// the fallback: it is used when the requester has no partner, or their partner has no row
-        /// in <see cref="PartnerRoutes"/>. Keeping it mandatory is what guarantees a request can
-        /// never be stranded with nowhere to go.
+        /// Required on a <see cref="StageRoutingModes.Fixed"/> stage — it is the only thing that
+        /// stage has to go on.
+        ///
+        /// On a <see cref="StageRoutingModes.ByRequesterPartner"/> stage it is the fallback for a
+        /// requester whose partner has no row in <see cref="PartnerRoutes"/>, and it is
+        /// **optional**: leaving it null declares the stage to be partner-only. A requester with no
+        /// partner — or one whose partner is not routed here — then has no department to review
+        /// them at this step, so the stage is skipped and the request goes straight to the next
+        /// stage that does resolve. The stage stays visible in the stepper, marked skipped with the
+        /// reason, so nobody has to guess why the request jumped a step.
+        ///
+        /// A workflow where *every* stage could be skipped is refused when it is saved, so a
+        /// request can still never be stranded with nowhere to go.
         /// </summary>
-        public Guid DepartmentId { get; set; }
+        public Guid? DepartmentId { get; set; }
         public Department? Department { get; set; }
 
         /// <summary>

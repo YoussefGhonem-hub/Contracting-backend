@@ -46,12 +46,22 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             branchId.Value, requestType, addressedDepartmentId, cancellationToken);
         if (stages.Count == 0) return null;
 
-        var first = stages[0];
-
-        // The first stage may itself be partner-routed, so the department it lands in has to be
-        // resolved rather than read straight off the stage.
+        // Stages may be partner-routed, so the department each one lands in has to be resolved
+        // rather than read straight off the stage — and a partner-only stage resolves to nothing
+        // for a requester who is not one of its partners. The request therefore starts at the
+        // first stage that actually applies to it, not blindly at sequence 1.
         var partnerId = await GetRequesterPartnerIdAsync(request, cancellationToken);
-        var firstDepartmentId = await ResolveStageDepartmentAsync(first, partnerId, cancellationToken);
+        var stageDepartments = await ResolveStageDepartmentsAsync(stages, partnerId, cancellationToken);
+
+        var first = stages.FirstOrDefault(s => stageDepartments[s.Id].HasValue);
+
+        // Every stage was partner-only and none of them covers this requester. Saving a workflow
+        // like that is refused, so this can only be old or hand-edited configuration: fall back to
+        // attaching nothing, which leaves the request on its ordinary status ladder rather than
+        // parking it at a stage nobody owns.
+        if (first is null) return null;
+
+        var firstDepartmentId = stageDepartments[first.Id]!.Value;
 
         // DepartmentId becomes "where the request is now"; OriginDepartmentId remembers where it
         // was submitted. For a workflow whose first stage is the submitting department these are
@@ -74,7 +84,17 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         string? comments,
         CancellationToken cancellationToken = default)
     {
-        if (request.WorkflowId is null || request.CurrentStageId is null)
+        if (request.WorkflowId is null)
+            return Error.Validation("Workflow.NotWorkflowDriven",
+                "This request is not running a workflow.");
+
+        // Reopening is the one action that applies to a request with NO current stage — that is
+        // precisely its precondition — so it is handled before the check below rejects exactly
+        // that state.
+        if (WorkflowActions.Is(actionType, WorkflowActions.Reopen))
+            return await BuildReopenAsync(request, toStageId, comments, cancellationToken);
+
+        if (request.CurrentStageId is null)
             return Error.Validation("Workflow.NotWorkflowDriven",
                 "This request is not running a workflow.");
 
@@ -103,8 +123,12 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         // partner department that the request is actually sitting in could not.
         var stageDepartments = await ResolveStageDepartmentsAsync(request, stages, cancellationToken);
 
+        // The request is sitting here, so this stage resolved when it arrived. Falling back to the
+        // request's own department covers configuration edited underneath an in-flight request.
+        var currentDepartmentId = stageDepartments[current.Id] ?? request.DepartmentId ?? Guid.Empty;
+
         var authorized = await IsAuthorizedForStageAsync(
-            stageDepartments[current.Id], request.WorkflowAssignedToId, cancellationToken);
+            currentDepartmentId, request.WorkflowAssignedToId, cancellationToken);
         if (authorized.IsError) return authorized.Errors;
 
         if (WorkflowActions.Is(actionType, WorkflowActions.Approve))
@@ -123,15 +147,126 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             $"Unknown workflow action '{actionType}'. Valid values: {string.Join(", ", WorkflowActions.All)}.");
     }
 
+    /// <summary>
+    /// Puts a request whose workflow has finished back onto a review stage.
+    ///
+    /// Only the department currently holding the request may do this — the one the workflow handed
+    /// it to, which is the department that discovers the problem (Purchasing cannot buy the rest of
+    /// a quantity a review cut). Authorization therefore runs against
+    /// <c>request.DepartmentId</c>, not against a stage: the request is not at one.
+    ///
+    /// <paramref name="toStageId"/> names the stage to go back to. Omitted, it picks the LAST stage
+    /// that can adjust items, because adjusting items is the reason to reopen; falling back to the
+    /// last stage overall would otherwise drop the request at a stage that cannot change anything.
+    /// Picking the last rather than the first keeps the re-review as short as the configuration
+    /// allows — the caller can still name an earlier stage to send it further back.
+    ///
+    /// A reason is mandatory. Reopening undoes a completion that people have already acted on, so
+    /// the trail has to say why.
+    /// </summary>
+    private async Task<ErrorOr<WorkflowTransition>> BuildReopenAsync(
+        IWorkflowDrivenRequest request,
+        Guid? toStageId,
+        string? comments,
+        CancellationToken cancellationToken)
+    {
+        if (request.CurrentStageId is not null)
+            return Error.Validation("Workflow.NotCompleted",
+                "This request is still inside its workflow. Use return to send it to an earlier stage.");
+
+        if (string.IsNullOrWhiteSpace(comments))
+            return Error.Validation("Workflow.ReopenReasonRequired",
+                "Say why the request is being reopened.");
+
+        var stages = await LoadStagesAsync(request.WorkflowId!.Value, cancellationToken);
+        if (stages.Count == 0)
+            return Error.Failure("Workflow.NoStages",
+                "The workflow attached to this request has no stages.");
+
+        // Which stages apply to THIS requester — a partner-only stage their partner is not routed
+        // to was skipped the first time round and cannot be reopened at.
+        var partnerId = await GetRequesterPartnerIdAsync(request, cancellationToken);
+        var stageDepartments = await ResolveStageDepartmentsAsync(stages, partnerId, cancellationToken);
+
+        RequestWorkflowStage? target;
+        if (toStageId.HasValue && toStageId.Value != Guid.Empty)
+        {
+            target = stages.FirstOrDefault(s => s.Id == toStageId.Value);
+            if (target is null)
+                return Error.Validation("Workflow.StageNotInWorkflow",
+                    "The stage to reopen at does not belong to this request's workflow.");
+
+            if (!stageDepartments[target.Id].HasValue)
+                return Error.Validation("Workflow.StageNotApplicable",
+                    "That stage was skipped for this request — the requester's partner is not routed to it "
+                    + "and the stage has no default department — so there is nobody there to reopen it at.");
+        }
+        else
+        {
+            target = stages.Where(s => s.CanAdjustItems && stageDepartments[s.Id].HasValue)
+                           .OrderBy(s => s.Sequence)
+                           .LastOrDefault();
+            if (target is null)
+                return Error.Validation("Workflow.NoAdjustableStage",
+                    "This workflow has no stage that can adjust line items for this request, so there is nothing to reopen it at. Name a stage explicitly if you still want to.");
+        }
+
+        // The department holding the request now is the one allowed to reopen it.
+        var holdingDepartmentId = request.DepartmentId ?? Guid.Empty;
+        if (holdingDepartmentId == Guid.Empty)
+            return Error.Validation("Workflow.NoDepartment",
+                "This request is not in a department, so there is nobody to authorize reopening it.");
+
+        var authorized = await IsAuthorizedForStageAsync(
+            holdingDepartmentId, request.WorkflowAssignedToId, cancellationToken);
+        if (authorized.IsError) return authorized.Errors;
+
+        var targetDepartmentId = stageDepartments[target.Id]!.Value;
+
+        return new WorkflowTransition
+        {
+            FromStageId      = null,              // it was not at a stage
+            ToStageId        = target.Id,
+            FromStatusId     = request.WorkflowStatusId,
+            ToStatusId       = target.StatusId,
+            FromDepartmentId = request.DepartmentId,
+            ToDepartmentId   = targetDepartmentId,
+            ActivityType     = WorkflowActivityTypes.WorkflowReopened,
+            Comments         = comments,
+            IsReopen         = true
+        };
+    }
+
     private async Task<ErrorOr<WorkflowTransition>> BuildApproveAsync(
         IWorkflowDrivenRequest request,
         List<RequestWorkflowStage> stages,
         RequestWorkflowStage current,
-        IReadOnlyDictionary<Guid, Guid> stageDepartments,
+        IReadOnlyDictionary<Guid, Guid?> stageDepartments,
         string? comments,
         CancellationToken cancellationToken)
     {
-        var next = stages.FirstOrDefault(s => s.Sequence > current.Sequence);
+        // Not simply "the next stage": a partner-only stage that this requester's partner is not
+        // routed to has no department to review them at, so it is passed over. Everything
+        // in between is recorded on the transition, so the timeline says which steps were skipped
+        // and the stepper can explain why.
+        var next = NextApplicableStage(stages, stageDepartments, current.Sequence);
+
+        var passedOver = stages
+            .Where(s => s.Sequence > current.Sequence
+                     && (next is null || s.Sequence < next.Sequence)
+                     && !stageDepartments[s.Id].HasValue)
+            .OrderBy(s => s.Sequence)
+            .ToList();
+
+        var skipped = new List<SkippedStage>();
+        if (passedOver.Count > 0)
+        {
+            var partner = await GetRequesterPartnerAsync(request, cancellationToken);
+            var (en, ar) = BuildSkipReason(partner.Id, partner.NameEn, partner.NameAr);
+            skipped = passedOver
+                .Select(s => new SkippedStage(s.Id, s.Sequence, s.NameEn, s.NameAr, $"{en} / {ar}"))
+                .ToList();
+        }
 
         // Final stage (or nothing after it): approving completes the request, and it lands in the
         // department it was originally addressed to.
@@ -143,7 +278,10 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         // Falls back to the final stage's department for rows with no recorded origin.
         if (current.IsFinal || next is null)
         {
-            var destinationDepartmentId = request.OriginDepartmentId ?? stageDepartments[current.Id];
+            var destinationDepartmentId = request.OriginDepartmentId
+                ?? stageDepartments[current.Id]
+                ?? request.DepartmentId
+                ?? Guid.Empty;
 
             var requiresGoodsReceipt = destinationDepartmentId != Guid.Empty
                 && await _db.Departmentes.AsNoTracking()
@@ -165,7 +303,8 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
                 ActivityType = WorkflowActivityTypes.WorkflowCompleted,
                 Comments = comments,
                 IsCompletion = true,
-                TriggersGoodsReceipt = requiresGoodsReceipt
+                TriggersGoodsReceipt = requiresGoodsReceipt,
+                SkippedStages = skipped
             };
         }
 
@@ -178,9 +317,10 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             FromDepartmentId = request.DepartmentId,
             // The next stage may be partner-routed, so this is the department resolved for this
             // request's requester, not the stage's configured fallback.
-            ToDepartmentId = stageDepartments[next.Id],
+            ToDepartmentId = stageDepartments[next.Id]!.Value,
             ActivityType = WorkflowActivityTypes.StageApproved,
-            Comments = comments
+            Comments = comments,
+            SkippedStages = skipped
         };
     }
 
@@ -188,7 +328,7 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         IWorkflowDrivenRequest request,
         List<RequestWorkflowStage> stages,
         RequestWorkflowStage current,
-        IReadOnlyDictionary<Guid, Guid> stageDepartments,
+        IReadOnlyDictionary<Guid, Guid?> stageDepartments,
         Guid? toStageId,
         string? comments)
     {
@@ -208,11 +348,21 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             if (target.Sequence >= current.Sequence)
                 return Error.Validation("Workflow.NotAnEarlierStage",
                     "A request can only be returned to a stage earlier than the current one.");
+
+            // A partner-only stage that this requester's partner is not routed to was never
+            // reviewed on the way up and has no department to send it back to.
+            if (!stageDepartments[target.Id].HasValue)
+                return Error.Validation("Workflow.StageNotApplicable",
+                    "That stage was skipped for this request — the requester's partner is not routed to it "
+                    + "and the stage has no default department — so there is nobody there to send it back to.");
         }
         else
         {
-            // Default: one stage back.
-            target = stages.LastOrDefault(s => s.Sequence < current.Sequence);
+            // Default: one stage back — the last earlier stage that actually applies to this
+            // request, so the default never lands on a step that was skipped on the way up.
+            target = stages.Where(s => s.Sequence < current.Sequence)
+                           .OrderBy(s => s.Sequence)
+                           .LastOrDefault(s => stageDepartments[s.Id].HasValue);
             if (target is null)
                 return Error.Validation("Workflow.AtFirstStage",
                     "This request is at the first stage and cannot be returned any further.");
@@ -227,7 +377,7 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             FromDepartmentId = request.DepartmentId,
             // Returning has to land in the same department that stage was routed to on the way
             // up, so the reviewer who already saw it is the one who sees it again.
-            ToDepartmentId = stageDepartments[target.Id],
+            ToDepartmentId = stageDepartments[target.Id]!.Value,
             ActivityType = WorkflowActivityTypes.StageReturned,
             Comments = comments
         };
@@ -377,9 +527,12 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         // The stepper must show the departments this request is actually travelling through, so a
         // partner-routed stage reads as the requester's partner department rather than the fixed
         // fallback nobody will ever see.
-        var stageDepartments = await ResolveStageDepartmentsAsync(request, stages, cancellationToken);
+        // The partner is named in the skip reason, so the stepper says *which* partner is not
+        // routed rather than leaving the reader to work it out.
+        var partner = await GetRequesterPartnerAsync(request, cancellationToken);
+        var stageDepartments = await ResolveStageDepartmentsAsync(stages, partner.Id, cancellationToken);
 
-        var departmentIds = stageDepartments.Values.Distinct().ToList();
+        var departmentIds = stageDepartments.Values.Where(v => v.HasValue).Select(v => v!.Value).Distinct().ToList();
         if (request.OriginDepartmentId.HasValue) departmentIds.Add(request.OriginDepartmentId.Value);
 
         var departments = await _db.Departmentes.AsNoTracking()
@@ -405,11 +558,21 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         foreach (var stage in stages)
         {
             var stageDepartmentId = stageDepartments[stage.Id];
-            var dept = departments.FirstOrDefault(d => d.Id == stageDepartmentId);
+            var dept = departments.FirstOrDefault(d => d.Id == (stageDepartmentId ?? Guid.Empty));
             var lastPassFrom = passes.LastOrDefault(p => p.FromStageId == stage.Id);
 
+            // A partner-only stage with nobody to review this particular requester. The stage is
+            // still listed — it is part of the workflow — but marked skipped and told why, so the
+            // stepper explains the jump instead of looking like a step went missing.
+            var isSkipped = !stageDepartmentId.HasValue;
+            string? skipEn = null, skipAr = null;
+            if (isSkipped)
+                (skipEn, skipAr) = BuildSkipReason(partner.Id, partner.NameEn, partner.NameAr);
+
             string state;
-            if (isComplete)
+            if (isSkipped)
+                state = RequestWorkflowStageStates.Skipped;
+            else if (isComplete)
                 // Every stage was passed to get here.
                 state = RequestWorkflowStageStates.Approved;
             else if (isRejected && current is not null && stage.Id == current.Id)
@@ -436,6 +599,9 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
                 StatusId = stage.StatusId,
                 CanAdjustItems = stage.CanAdjustItems,
                 IsFinal = stage.IsFinal,
+                IsSkipped = isSkipped,
+                SkipReasonEn = skipEn,
+                SkipReasonAr = skipAr,
                 State = state,
                 ActionedById = lastPassFrom?.EngineerId,
                 ActionedByName = lastPassFrom?.EngineerName,
@@ -445,8 +611,10 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         }
 
         var finalStage = stages.LastOrDefault(s => s.IsFinal) ?? stages[^1];
-        var destinationId = request.OriginDepartmentId ?? stageDepartments[finalStage.Id];
-        var destination = departments.FirstOrDefault(d => d.Id == destinationId);
+        var destinationId = request.OriginDepartmentId
+            ?? stageDepartments[finalStage.Id]
+            ?? request.DepartmentId;
+        var destination = departments.FirstOrDefault(d => d.Id == (destinationId ?? Guid.Empty));
 
         var state2 = new RequestWorkflowStateDto
         {
@@ -460,6 +628,11 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             // "3 of 3" header reading sensibly instead of dropping to "0 of 3".
             CurrentSequence = current?.Sequence ?? (isComplete ? stages.Count : 0),
             TotalStages = stages.Count,
+            // What this particular request actually goes through, once partner-only stages that
+            // do not cover its requester are taken out. TotalStages still counts every configured
+            // stage, so an existing "x of y" header keeps working unchanged.
+            ApplicableStages = stageStates.Count(s => !s.IsSkipped),
+            SkippedStageIds = stageStates.Where(s => s.IsSkipped).Select(s => s.StageId).ToList(),
             DestinationDepartmentId = destinationId,
             DestinationDepartmentNameEn = destination?.nameEn,
             DestinationDepartmentNameAr = destination?.nameAr,
@@ -475,11 +648,41 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             // handles the request normally, so the client should fall back to its ordinary
             // status/assignment UI rather than show a workflow obstruction.
             state2.BlockedReason = isRejected ? "This request has been rejected." : null;
+
+            // A finished request can be sent back for another review — the department holding it is
+            // the one that finds out the approved quantities do not work. Rejected is terminal and
+            // stays that way.
+            if (isComplete && !isRejected && request.DepartmentId.HasValue)
+            {
+                var mayAct = await IsAuthorizedForStageAsync(
+                    request.DepartmentId.Value, request.WorkflowAssignedToId, cancellationToken);
+
+                if (!mayAct.IsError)
+                {
+                    var reopenTargets = stages
+                        .Where(s => s.CanAdjustItems && stageDepartments[s.Id].HasValue)
+                        .ToList();
+                    if (reopenTargets.Count > 0)
+                    {
+                        state2.CanReopen = true;
+                        state2.ReopenableStageIds = reopenTargets.Select(s => s.Id).ToList();
+                    }
+
+                    // The holding department may correct its own adjustments without reopening.
+                    // Which rows is not the engine's business — it does not know the item tables —
+                    // so the flag says "the edit screen is available", and the per-row rule
+                    // ("a row a review stage cut needs a reopen") is enforced on submit.
+                    state2.CanAdjustItems = true;
+                    state2.IsDepartmentCorrection = true;
+                }
+            }
+
             return state2;
         }
 
         var authorized = await IsAuthorizedForStageAsync(
-            stageDepartments[current.Id], request.WorkflowAssignedToId, cancellationToken);
+            stageDepartments[current.Id] ?? request.DepartmentId ?? Guid.Empty,
+            request.WorkflowAssignedToId, cancellationToken);
         if (authorized.IsError)
         {
             state2.BlockedReason = authorized.FirstError.Description;
@@ -488,7 +691,9 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
 
         state2.CanApprove = true;
         state2.CanReject = true;
-        state2.CanReturn = stages.Any(s => s.Sequence < current.Sequence);
+        // Only an earlier stage that applies to this request counts — a skipped one was never
+        // reviewed and has nobody to send it back to.
+        state2.CanReturn = stages.Any(s => s.Sequence < current.Sequence && stageDepartments[s.Id].HasValue);
         state2.CanAdjustItems = current.CanAdjustItems;
 
         // Available at every stage, including the first, which has no earlier stage to return to.
@@ -499,13 +704,40 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
 
     // ---------------- ITEM ADJUSTMENT ----------------
 
-    public async Task<ErrorOr<RequestWorkflowStage>> EnsureCanAdjustItemsAsync(
+    public async Task<ErrorOr<ItemAdjustmentPermit>> EnsureCanAdjustItemsAsync(
         IWorkflowDrivenRequest request,
         CancellationToken cancellationToken = default)
     {
-        if (request.WorkflowId is null || request.CurrentStageId is null)
+        if (request.WorkflowId is null)
             return Error.Validation("Workflow.NotWorkflowDriven",
                 "This request is not running a workflow, so there is no review stage to adjust items in.");
+
+        // ── Department correction ────────────────────────────────────────────────────
+        // The workflow is over and the request is sitting with the department it was addressed to.
+        // That department may itself have cut a quantity — nothing says the only cuts come from
+        // review stages — and when the site disputes its own cut, sending the request back through
+        // stages that approved the line untouched would ask them to re-decide something they never
+        // decided. So the holding department may edit directly, under the same team-lead /
+        // assignee rules. The caller enforces the other half of the rule: it may only touch rows
+        // that a review stage did NOT adjust.
+        if (request.CurrentStageId is null)
+        {
+            var holdingDepartmentId = request.DepartmentId ?? Guid.Empty;
+            if (holdingDepartmentId == Guid.Empty)
+                return Error.Validation("Workflow.NoDepartment",
+                    "This request is not in a department, so there is nobody authorized to adjust its items.");
+
+            var mayCorrect = await IsAuthorizedForStageAsync(
+                holdingDepartmentId, request.WorkflowAssignedToId, cancellationToken);
+            if (mayCorrect.IsError) return mayCorrect.Errors;
+
+            return new ItemAdjustmentPermit
+            {
+                Stage = null,
+                IsDepartmentCorrection = true,
+                DepartmentId = holdingDepartmentId
+            };
+        }
 
         var stage = await _db.RequestWorkflowStages.AsNoTracking()
             .FirstOrDefaultAsync(s => s.Id == request.CurrentStageId.Value, cancellationToken);
@@ -518,13 +750,51 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
                 "The stage this request is currently at does not allow adjusting line items.");
 
         var partnerId = await GetRequesterPartnerIdAsync(request, cancellationToken);
-        var stageDepartmentId = await ResolveStageDepartmentAsync(stage, partnerId, cancellationToken);
+        // The request is sitting at this stage, so it resolved when it arrived here; the request's
+        // own department covers configuration that was edited underneath it since.
+        var stageDepartmentId = await ResolveStageDepartmentAsync(stage, partnerId, cancellationToken)
+            ?? request.DepartmentId ?? Guid.Empty;
 
         var authorized = await IsAuthorizedForStageAsync(
             stageDepartmentId, request.WorkflowAssignedToId, cancellationToken);
         if (authorized.IsError) return authorized.Errors;
 
-        return stage;
+        return new ItemAdjustmentPermit
+        {
+            Stage = stage,
+            IsDepartmentCorrection = false,
+            DepartmentId = stageDepartmentId
+        };
+    }
+
+    public async Task<List<Guid>> FindAdjustmentsOutsideDepartmentAsync(
+        IReadOnlyDictionary<Guid, Guid> adjusterByRowId,
+        Guid departmentId,
+        CancellationToken cancellationToken = default)
+    {
+        if (adjusterByRowId.Count == 0 || departmentId == Guid.Empty) return new List<Guid>();
+
+        var engineerIds = adjusterByRowId.Values.Distinct().ToList();
+
+        // IgnoreQueryFilters on both: an adjuster who has since been soft-deleted, or whose
+        // membership row was tidied away, must not suddenly read as an outsider and turn a row the
+        // department legitimately owns into one it is locked out of.
+        var viaJoinTable = await _db.EngineerDepartments.AsNoTracking().IgnoreQueryFilters()
+            .Where(ed => engineerIds.Contains(ed.EngineerId) && ed.DepartmentId == departmentId)
+            .Select(ed => ed.EngineerId)
+            .ToListAsync(cancellationToken);
+
+        var viaLegacyColumn = await _db.Engineers.AsNoTracking().IgnoreQueryFilters()
+            .Where(e => engineerIds.Contains(e.Id) && e.DepartmentId == departmentId)
+            .Select(e => e.Id)
+            .ToListAsync(cancellationToken);
+
+        var inDepartment = viaJoinTable.Concat(viaLegacyColumn).ToHashSet();
+
+        return adjusterByRowId
+            .Where(kv => !inDepartment.Contains(kv.Value))
+            .Select(kv => kv.Key)
+            .ToList();
     }
 
     // ---------------- AUTHORIZATION ----------------
@@ -662,10 +932,50 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
     // ---------------- PARTNER ROUTING ----------------
 
     /// <summary>
+    /// The requester's partner with its name, for the places that have to explain a routing
+    /// decision rather than only make one. One query instead of two.
+    /// </summary>
+    private async Task<(Guid? Id, string? NameEn, string? NameAr)> GetRequesterPartnerAsync(
+        IWorkflowDrivenRequest request, CancellationToken cancellationToken)
+    {
+        var partnerId = await GetRequesterPartnerIdAsync(request, cancellationToken);
+        if (partnerId is null || partnerId == Guid.Empty) return (null, null, null);
+
+        // IgnoreQueryFilters for the same reason as everywhere else here: a retired partner still
+        // has to be nameable on a request that was routed under it.
+        var partner = await _db.Partners.AsNoTracking().IgnoreQueryFilters()
+            .Where(p => p.Id == partnerId.Value)
+            .Select(p => new { p.nameEn, p.nameAr })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        return (partnerId, partner?.nameEn, partner?.nameAr);
+    }
+
+    /// <summary>
+    /// Why a stage does not apply to this requester, in both languages. One wording, used by the
+    /// stepper and by the activity log, so the two can never drift apart.
+    /// </summary>
+    private static (string En, string Ar) BuildSkipReason(Guid? partnerId, string? pEn, string? pAr)
+    {
+        if (partnerId is null)
+            return ("Skipped — the requester has no partner, and this step is only for requesters "
+                    + "whose partner is routed to a department here.",
+                    "تم تخطّيها — مقدّم الطلب مش تابع لأى partner، والمرحلة دى مخصصة فقط لمقدّمى "
+                    + "الطلبات اللى الـ partner بتاعهم متوجّه لإدارة فى المرحلة دى.");
+
+        var en = pEn ?? pAr ?? "their partner";
+        var ar = pAr ?? pEn ?? "الـ partner بتاعه";
+        return ($"Skipped — partner '{en}' has no department configured on this step, and the step "
+                + "has no default department.",
+                $"تم تخطّيها — الـ partner '{ar}' مفيش ليه إدارة متظبطة فى المرحلة دى، والمرحلة "
+                + "مالهاش إدارة افتراضية.");
+    }
+
+    /// <summary>
     /// Which shareholder partner the person who raised this request belongs to, or null when they
     /// belong to none (or the branch is not run by partners at all, which is every branch today
-    /// except Egypt). Null is not an error: every partner-routed stage keeps a fixed fallback
-    /// department precisely so a request from a partnerless employee still has somewhere to go.
+    /// except Egypt). Null is not an error: a partner-routed stage with a fallback department
+    /// still takes them, and a partner-only one is simply skipped.
     /// </summary>
     private async Task<Guid?> GetRequesterPartnerIdAsync(
         IWorkflowDrivenRequest request, CancellationToken cancellationToken)
@@ -688,15 +998,17 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
     /// particular request: the stage's own department for a <c>Fixed</c> stage, and the department
     /// mapped to the requester's partner for a <c>ByRequesterPartner</c> one.
     ///
-    /// Two fallbacks, both deliberate, both landing on the stage's own department: the requester
-    /// has no partner, or the partner has no route configured for this stage. A request can
-    /// therefore never be stranded by half-finished configuration, which is the whole reason
-    /// <c>RequestWorkflowStage.DepartmentId</c> stayed mandatory.
+    /// A null value means <b>this stage does not apply to this request</b> and is skipped. That
+    /// happens on a partner-routed stage with no default department when the requester has no
+    /// partner, or when their partner has no route configured here — the stage was declared
+    /// partner-only, and this requester is not one of its partners. A partner-routed stage that
+    /// does carry a default department still falls back to it exactly as before, so nothing about
+    /// existing configuration changes.
     ///
     /// One query for the whole workflow rather than one per stage, because the stepper in
     /// <see cref="GetStateAsync"/> needs all of them at once.
     /// </summary>
-    private async Task<Dictionary<Guid, Guid>> ResolveStageDepartmentsAsync(
+    private async Task<Dictionary<Guid, Guid?>> ResolveStageDepartmentsAsync(
         IWorkflowDrivenRequest request,
         IReadOnlyCollection<RequestWorkflowStage> stages,
         CancellationToken cancellationToken)
@@ -709,20 +1021,20 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         // No partner-routed stage in this workflow — which is every workflow configured before
         // this feature existed — so the requester's partner is not even worth looking up.
         if (partnerRouted.Count == 0)
-            return stages.ToDictionary(s => s.Id, s => s.DepartmentId);
+            return stages.ToDictionary(s => s.Id, s => Normalize(s.DepartmentId));
 
         var partnerId = await GetRequesterPartnerIdAsync(request, cancellationToken);
         return await ResolveStageDepartmentsAsync(stages, partnerId, cancellationToken);
     }
 
-    private async Task<Dictionary<Guid, Guid>> ResolveStageDepartmentsAsync(
+    private static Guid? Normalize(Guid? id) => id is null || id == Guid.Empty ? null : id;
+
+    private async Task<Dictionary<Guid, Guid?>> ResolveStageDepartmentsAsync(
         IReadOnlyCollection<RequestWorkflowStage> stages,
         Guid? partnerId,
         CancellationToken cancellationToken)
     {
-        var map = stages.ToDictionary(s => s.Id, s => s.DepartmentId);
-
-        if (partnerId is null || partnerId == Guid.Empty) return map;
+        var map = stages.ToDictionary(s => s.Id, s => Normalize(s.DepartmentId));
 
         var partnerRoutedStageIds = stages
             .Where(s => StageRoutingModes.ByRequesterPartner.Equals(
@@ -731,6 +1043,10 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
             .ToList();
 
         if (partnerRoutedStageIds.Count == 0) return map;
+
+        // No partner at all: every partner-routed stage keeps whatever default it has, which is
+        // null for the partner-only ones — those are the stages this requester skips.
+        if (partnerId is null || partnerId == Guid.Empty) return map;
 
         // IgnoreQueryFilters for the same reason as the requester lookup: retiring a partner or
         // tidying a route must not re-route requests that are already mid-approval under it.
@@ -752,7 +1068,19 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
         return map;
     }
 
-    private async Task<Guid> ResolveStageDepartmentAsync(
+    /// <summary>
+    /// The first stage at or after <paramref name="afterSequence"/> that this request actually has
+    /// a department for — i.e. the next stage that is not skipped. Null when there is none left.
+    /// </summary>
+    private static RequestWorkflowStage? NextApplicableStage(
+        IEnumerable<RequestWorkflowStage> stages,
+        IReadOnlyDictionary<Guid, Guid?> stageDepartments,
+        int afterSequence)
+        => stages.Where(s => s.Sequence > afterSequence)
+                 .OrderBy(s => s.Sequence)
+                 .FirstOrDefault(s => stageDepartments[s.Id].HasValue);
+
+    private async Task<Guid?> ResolveStageDepartmentAsync(
         RequestWorkflowStage stage, Guid? partnerId, CancellationToken cancellationToken)
     {
         var map = await ResolveStageDepartmentsAsync(new[] { stage }, partnerId, cancellationToken);

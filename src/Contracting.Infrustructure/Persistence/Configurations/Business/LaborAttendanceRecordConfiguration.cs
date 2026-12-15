@@ -10,6 +10,8 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
         {
             builder.ToTable("LaborAttendanceRecords", "business");
             builder.Property(r => r.Name).HasMaxLength(300);
+            // 100, matching TransferRequestItem.ItemCode and FinancialClearanceItem.Code.
+            builder.Property(r => r.ItemCode).HasMaxLength(100);
             builder.Property(r => r.JobTitle).HasMaxLength(300);
             builder.Property(r => r.AttendanceStatus).HasConversion<string>();
             builder.Property(r => r.DailyRate).HasColumnType("decimal(18,2)");

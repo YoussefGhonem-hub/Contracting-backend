@@ -81,11 +81,18 @@ namespace Contracting.Infrustructure.Features.business
                 if (attendanceStatus == WorkerAttendanceStatus.Absent && rec.OvertimeHours > 0)
                     return Error.Validation("LaborAttendance.AbsentWithOvertime", $"Worker '{rec.Name}' is absent but has overtime hours.");
 
+                // The column is nvarchar(100); refusing here gives a readable message instead of
+                // a truncation error from SQL Server.
+                if (rec.ItemCode is { Length: > 100 })
+                    return Error.Validation("LaborAttendance.ItemCodeTooLong",
+                        $"Item code for worker '{rec.Name}' cannot exceed 100 characters.");
+
                 var totalAmount = CalculateTotalAmount(attendanceStatus, rec.DailyRate, rec.OvertimeHours);
 
                 request.Records.Add(new LaborAttendanceRecord
                 {
                     Name = rec.Name,
+                    ItemCode = string.IsNullOrWhiteSpace(rec.ItemCode) ? null : rec.ItemCode.Trim(),
                     JobTitle = rec.JobTitle,
                     AttendanceStatus = attendanceStatus,
                     DailyRate = rec.DailyRate,
@@ -283,6 +290,9 @@ namespace Contracting.Infrustructure.Features.business
                     if (Enum.TryParse<WorkerAttendanceStatus>(rec.AttendanceStatus, true, out var ats)
                         && ats == WorkerAttendanceStatus.Absent && rec.OvertimeHours > 0)
                         return Error.Validation("LaborAttendance.AbsentWithOvertime", $"Worker '{rec.Name}' is absent but has overtime hours.");
+                    if (rec.ItemCode is { Length: > 100 })
+                        return Error.Validation("LaborAttendance.ItemCodeTooLong",
+                            $"Item code for worker '{rec.Name}' cannot exceed 100 characters.");
                 }
 
                 var names = dto.Records.Where(r => !string.IsNullOrWhiteSpace(r.Name))
@@ -303,6 +313,7 @@ namespace Contracting.Infrustructure.Features.business
                     {
                         LaborAttendanceRequestId = dto.Id,
                         Name = rec.Name,
+                        ItemCode = string.IsNullOrWhiteSpace(rec.ItemCode) ? null : rec.ItemCode.Trim(),
                         JobTitle = rec.JobTitle,
                         AttendanceStatus = attendanceStatus,
                         DailyRate = rec.DailyRate,
@@ -589,11 +600,30 @@ namespace Contracting.Infrustructure.Features.business
             if (request is null)
                 return Error.NotFound("LaborAttendance.NotFound", "Labor attendance request not found.");
 
-            var stage = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
-            if (stage.IsError) return stage.Errors;
+            var permitResult = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
+            if (permitResult.IsError) return permitResult.Errors;
+            var permit = permitResult.Value;
 
             if (dto.Items is null || dto.Items.Count == 0)
                 return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
+
+            // "Whoever cut it, fixes it" — the holding department correcting a finished sheet may
+            // only touch records it adjusted itself or that nobody touched. A record a review stage
+            // cut needs a reopen, not a quiet overwrite.
+            if (permit.IsDepartmentCorrection)
+            {
+                var adjusters = (request.Records ?? new List<LaborAttendanceRecord>())
+                    .Where(i => dto.Items.Any(d => d.ItemId == i.Id) && i.AdjustedById.HasValue)
+                    .ToDictionary(i => i.Id, i => i.AdjustedById!.Value);
+
+                var blocked = await _workflow.FindAdjustmentsOutsideDepartmentAsync(
+                    adjusters, permit.DepartmentId, cancellationToken);
+
+                if (blocked.Count > 0)
+                    return Error.Validation("Review.AdjustedByAnotherDepartment",
+                        $"{blocked.Count} of the record(s) sent were adjusted by a review stage, not by this department. "
+                        + "Reopen the sheet to change those, or leave them out of this edit.");
+            }
 
             var engineerId = await _db.Engineers
                 .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
@@ -645,9 +675,11 @@ namespace Contracting.Infrustructure.Features.business
                 EngineerId               = engineerId,
                 FromStatusId             = request.StatusId,
                 ToStatusId               = request.StatusId ?? Guid.Empty,
-                FromStageId              = stage.Value.Id,
-                ToStageId                = stage.Value.Id,
-                ActionType               = WorkflowActivityTypes.ItemsAdjusted,
+                FromStageId              = permit.Stage?.Id,
+                ToStageId                = permit.Stage?.Id,
+                ActionType               = permit.IsDepartmentCorrection
+                    ? WorkflowActivityTypes.ItemsCorrectedByDepartment
+                    : WorkflowActivityTypes.ItemsAdjusted,
                 Comments                 = string.IsNullOrWhiteSpace(dto.Comments)
                     ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
                     : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
@@ -666,6 +698,7 @@ namespace Contracting.Infrustructure.Features.business
                 {
                     ItemId          = i.Id,
                     AmountKind      = "Amount",
+                    Code            = i.ItemCode,
                     Name            = i.Name,
                     Unit            = i.JobTitle,
                     Notes           = i.Notes,
@@ -876,7 +909,13 @@ namespace Contracting.Infrustructure.Features.business
 
             // Sheets running a configured stage workflow go through the engine instead of the
             // hard-coded ladder below: the stage decides the status and the owning department.
-            if (request.CurrentStageId.HasValue && WorkflowActions.IsWorkflowAction(dto.ActionType))
+            //
+            // Reopen is the exception to "must be at a stage": it is how a FINISHED request is put
+            // back onto a review stage, so having no current stage is its precondition. The engine
+            // rejects it when the request is still at one.
+            if (WorkflowActions.IsWorkflowAction(dto.ActionType)
+                && (request.CurrentStageId.HasValue
+                    || (request.WorkflowId.HasValue && WorkflowActions.Is(dto.ActionType, WorkflowActions.Reopen))))
                 return await TakeWorkflowActionAsync(id, engineer, dto);
 
             switch (dto.ActionType.ToLower())
@@ -1283,6 +1322,23 @@ namespace Contracting.Infrustructure.Features.business
                 Comments     = transition.Comments
             });
 
+            // One row per stage the request passed straight over, so the timeline accounts for
+            // the jump instead of showing an unexplained gap.
+            foreach (var skipped in transition.SkippedStages)
+            {
+                _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
+                {
+                    LaborAttendanceRequestId = request.Id,
+                    EngineerId   = engineer?.Id,
+                    FromStatusId = transition.FromStatusId,
+                    ToStatusId   = transition.ToStatusId,
+                    FromStageId  = transition.FromStageId,
+                    ToStageId    = skipped.StageId,
+                    ActionType   = WorkflowActivityTypes.StageSkipped,
+                    Comments     = $"{skipped.NameEn ?? $"Stage {skipped.Sequence}"}: {skipped.Reason}"
+                });
+            }
+
             await _db.SaveChangesAsync();
 
             // Read back WITHOUT the visibility filter: the change is already committed, and it can
@@ -1326,6 +1382,7 @@ namespace Contracting.Infrustructure.Features.business
             {
                 Id = rec.Id,
                 Name = rec.Name,
+                ItemCode = rec.ItemCode,
                 JobTitle = rec.JobTitle,
                 AttendanceStatus = rec.AttendanceStatus.ToString(),
                 DailyRate = rec.DailyRate,

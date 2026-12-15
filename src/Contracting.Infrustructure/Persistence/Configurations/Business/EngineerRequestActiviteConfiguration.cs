@@ -10,7 +10,8 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
         {
             builder.ToTable("EngineerRequestActivites", "business");
             builder.Property(a => a.ActionType).HasMaxLength(2000);
-            builder.Property(a => a.Comments).HasMaxLength(1000);
+            // Free text: the reason someone returned, rejected or reopened a request.
+            builder.Property(a => a.Comments).HasColumnType("nvarchar(max)");
         }
     }
 }

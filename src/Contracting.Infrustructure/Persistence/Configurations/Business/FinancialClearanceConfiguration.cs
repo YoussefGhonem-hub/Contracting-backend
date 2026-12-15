@@ -11,7 +11,8 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
             builder.ToTable("FinancialClearances", "business");
             builder.Property(r => r.ClearanceNumber).HasMaxLength(50);
             builder.Property(r => r.EmployeeName).HasMaxLength(300);
-            builder.Property(r => r.Notes).HasMaxLength(1000);
+            // Free text, same reasoning as EngineerRequest.Descreption.
+            builder.Property(r => r.Notes).HasColumnType("nvarchar(max)");
             builder.Property(r => r.AdvanceAmount).HasColumnType("decimal(18,2)");
             builder.Property(r => r.SpentAmount).HasColumnType("decimal(18,2)");
             builder.Property(r => r.RemainingAmount).HasColumnType("decimal(18,2)");

@@ -9,7 +9,9 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
         public void Configure(EntityTypeBuilder<EngineerRequestNotes> builder)
         {
             builder.ToTable("EngineerRequestNotes", "business");
-            builder.Property(n => n.note).HasMaxLength(2000);
+            // Free text, same reasoning as EngineerRequest.Descreption: a long pasted note
+            // must not come back as a truncation error.
+            builder.Property(n => n.note).HasColumnType("nvarchar(max)");
         }
     }
 }
