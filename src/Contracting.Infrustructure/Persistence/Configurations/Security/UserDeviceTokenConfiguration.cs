@@ -10,6 +10,7 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Security
         {
             builder.ToTable("UserDeviceTokens", "security");
             builder.Property(t => t.FcmToken).IsRequired().HasMaxLength(500);
+            builder.Property(t => t.Language).HasMaxLength(10);
             builder.HasIndex(t => new { t.UserId, t.FcmToken }).IsUnique();
         }
     }

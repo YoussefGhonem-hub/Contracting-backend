@@ -6,9 +6,15 @@ namespace Contracting.Infrustructure.Inteface.Helper
 {
     public interface INotificationService
     {
-        Task SendNotificationToUserAsync(Guid userId, string title, string body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null);
+        /// <summary>
+        /// Title and body carry both English and Arabic (build them with
+        /// <c>_localizer.Bilingual(key, ...)</c>): each of the recipient's devices gets the push in
+        /// the language it registered with, and the notification list shows the language the
+        /// reader's app is in.
+        /// </summary>
+        Task SendNotificationToUserAsync(Guid userId, NotificationText title, NotificationText body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null);
         /// <summary>Fan-out variant — always delivers even when userId == current acting user. Use for department-wide notifications where the actor is also a recipient (e.g. team lead approves and should still see the dept notification).</summary>
-        Task SendFanOutNotificationAsync(Guid userId, string title, string body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null);
+        Task SendFanOutNotificationAsync(Guid userId, NotificationText title, NotificationText body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null);
         Task SendAsync(PushNotificationDto notification);
         Task<bool> GenerateToken(string token);
         Task<bool> RemoveToken(string token);
