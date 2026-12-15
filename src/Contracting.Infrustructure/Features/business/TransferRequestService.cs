@@ -404,8 +404,8 @@ namespace Contracting.Infrustructure.Features.business
                 if (newAssignee.ApplicationUserId != Guid.Empty)
                     await _notificationService.SendNotificationToUserAsync(
                         newAssignee.ApplicationUserId,
-                        "Transfer Request Assigned",
-                        $"Transfer request {request.RequestNumber} has been assigned to you.",
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationTransferAssignedTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationTransferAssignedBody, request.RequestNumber),
                         request.Id,
                         request.DepartmentId);
             }
@@ -882,8 +882,8 @@ namespace Contracting.Infrustructure.Features.business
             // missing notification can actually be diagnosed instead of leaving zero trace.
             if (isCompletionAction && notifyDepartmentIds.Any())
             {
-                var title = _localizer[SharedResourcesKeys.NotificationTransferCompletedTitle].Value;
-                var body  = _localizer[SharedResourcesKeys.NotificationTransferCompletedBody].Value;
+                var title = _localizer.Bilingual(SharedResourcesKeys.NotificationTransferCompletedTitle);
+                var body  = _localizer.Bilingual(SharedResourcesKeys.NotificationTransferCompletedBody);
 
                 foreach (var deptId in notifyDepartmentIds)
                 {
@@ -959,8 +959,8 @@ namespace Contracting.Infrustructure.Features.business
 
                     await _notificationService.SendNotificationToUserAsync(
                         request.RequestedBy.ApplicationUserId,
-                        _localizer[titleKey].Value,
-                        _localizer[bodyKey].Value,
+                        _localizer.Bilingual(titleKey),
+                        _localizer.Bilingual(bodyKey),
                         id,
                         null,
                         null,

@@ -18,7 +18,9 @@ using Contracting.Shared.Dtos.MasterDtos.ProjectDtos;
 using Contracting.Shared.Dtos.MasterDtos.StatusDtos;
 using ErrorOr;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using Contracting.Shared.Resources;
 
 namespace Contracting.Infrustructure.Features.business
 {
@@ -29,10 +31,12 @@ namespace Contracting.Infrustructure.Features.business
         private readonly INotificationService _notificationService;
         private readonly ILogger<LaborAttendanceService> _logger;
         private readonly IRequestWorkflowEngine _workflow;
+        private readonly IStringLocalizer<SharedResources> _localizer;
 
-        public LaborAttendanceService(ApplicationDbContext db, Storage.AWS3.Services.IStorageService storageService, INotificationService notificationService, ILogger<LaborAttendanceService> logger, IRequestWorkflowEngine workflow)
+        public LaborAttendanceService(ApplicationDbContext db, Storage.AWS3.Services.IStorageService storageService, INotificationService notificationService, ILogger<LaborAttendanceService> logger, IRequestWorkflowEngine workflow, IStringLocalizer<SharedResources> localizer)
         {
             _db = db;
+            _localizer = localizer;
             _storageService = storageService;
             _notificationService = notificationService;
             _logger = logger;
@@ -168,8 +172,8 @@ namespace Contracting.Infrustructure.Features.business
                     {
                         await _notificationService.SendNotificationToUserAsync(
                             teamLeadUserId,
-                            "New Labor Attendance Request",
-                            $"A new labor attendance request {request.RequestNumber} has been submitted.",
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceNewTitle),
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceNewBody, request.RequestNumber),
                             request.Id,
                             deptId);
                     }
@@ -184,8 +188,8 @@ namespace Contracting.Infrustructure.Features.business
                         foreach (var uid in joinIds.Union(legacyIds).Where(u => u != Guid.Empty).Distinct())
                             await _notificationService.SendNotificationToUserAsync(
                                 uid,
-                                "New Labor Attendance Request",
-                                $"A new labor attendance request {request.RequestNumber} has been submitted.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceNewTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceNewBody, request.RequestNumber),
                                 request.Id,
                                 deptId);
                     }
@@ -410,8 +414,8 @@ namespace Contracting.Infrustructure.Features.business
                 {
                     await _notificationService.SendNotificationToUserAsync(
                         teamLeadUserId,
-                        "Labor Attendance Request Updated",
-                        $"Request {requestNumber} was updated with the missing information you requested and is ready for review.",
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceUpdatedTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceUpdatedBody, requestNumber),
                         requestId,
                         departmentId);
                 }
@@ -1036,16 +1040,16 @@ namespace Contracting.Infrustructure.Features.business
                 case "assign":
                     await _notificationService.SendNotificationToUserAsync(
                         assignedEngineer!.ApplicationUserId,
-                        "Labor Attendance Request Assigned",
-                        $"Request {request.RequestNumber} has been assigned to you for review.",
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceAssignedTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceAssignedBody, request.RequestNumber),
                         id);
                     break;
                 case "validate":
                     if (supervisorUserId.HasValue)
                         await _notificationService.SendNotificationToUserAsync(
                             supervisorUserId.Value,
-                            "Labor Attendance Request Validated",
-                            $"Your request {request.RequestNumber} has been validated.",
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceValidatedTitle),
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceValidatedBody, request.RequestNumber),
                             id);
 
                     try
@@ -1094,8 +1098,8 @@ namespace Contracting.Infrustructure.Features.business
                                 foreach (var recipientUserId in recipients)
                                     await _notificationService.SendFanOutNotificationAsync(
                                         recipientUserId,
-                                        "Labor Attendance Request Ready for Processing",
-                                        $"Labor request {request.RequestNumber} has been validated and is ready for processing.",
+                                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReadyTitle),
+                                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReadyBody, request.RequestNumber),
                                         id, deptId, null, "LaborAttendance");
                             }
                         }
@@ -1111,8 +1115,8 @@ namespace Contracting.Infrustructure.Features.business
                     if (supervisorUserId.HasValue)
                         await _notificationService.SendNotificationToUserAsync(
                             supervisorUserId.Value,
-                            "Labor Attendance Request Rejected",
-                            $"Your request {request.RequestNumber} has been rejected. {dto.Comments}",
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceRejectedTitle),
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceRejectedBody, request.RequestNumber, dto.Comments),
                             id);
                     break;
                 case "missing_info":
@@ -1121,8 +1125,8 @@ namespace Contracting.Infrustructure.Features.business
                     if (supervisorUserId.HasValue)
                         await _notificationService.SendNotificationToUserAsync(
                             supervisorUserId.Value,
-                            "Labor Attendance Request - Missing Information",
-                            $"Your request {request.RequestNumber} requires additional information. {dto.Comments}",
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceMissingInfoTitle),
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceMissingInfoBody, request.RequestNumber, dto.Comments),
                             id);
                     break;
             }
@@ -1231,8 +1235,8 @@ namespace Contracting.Infrustructure.Features.business
 
             await _notificationService.SendNotificationToUserAsync(
                 newAssignee.ApplicationUserId,
-                "Labor Attendance Request Reassigned",
-                $"Request {request.RequestNumber} has been reassigned to you.",
+                _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReassignedTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReassignedBody, request.RequestNumber),
                 id);
 
             // Read back WITHOUT the visibility filter: the change is already committed, and it can

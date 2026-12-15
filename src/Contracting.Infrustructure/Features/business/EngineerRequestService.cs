@@ -304,8 +304,8 @@ public class EngineerRequestService : IEngineerRequestService
         {
             await _notificationService.SendNotificationToUserAsync(
                 userId,
-                _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
-                _localizer[SharedResourcesKeys.NotificationNewRequestBody],
+                _localizer.Bilingual(SharedResourcesKeys.NotificationNewRequestTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationNewRequestBody),
                 request.Id,
                 request.DepartmentId);
         }
@@ -490,8 +490,8 @@ public class EngineerRequestService : IEngineerRequestService
             // Named assignee: tell them directly.
             await _notificationService.SendNotificationToUserAsync(
                 assignedEngineer.ApplicationUserId,
-                _localizer[SharedResourcesKeys.NotificationAssignedTitle],
-                _localizer[SharedResourcesKeys.NotificationAssignedBody],
+                _localizer.Bilingual(SharedResourcesKeys.NotificationAssignedTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationAssignedBody),
                 request.Id,
                 request.DepartmentId);
         }
@@ -1757,8 +1757,8 @@ public class EngineerRequestService : IEngineerRequestService
             // Notify the request creator that team lead took action
             await _notificationService.SendNotificationToUserAsync(
                 request.Engineer.ApplicationUserId,
-                _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle],
-                _localizer[SharedResourcesKeys.NotificationRequestUpdatedBody],
+                _localizer.Bilingual(SharedResourcesKeys.NotificationRequestUpdatedTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationRequestUpdatedBody),
                 request.Id);
         }
 
@@ -1770,8 +1770,8 @@ public class EngineerRequestService : IEngineerRequestService
             // Notify the engineer who was assigned
             await _notificationService.SendNotificationToUserAsync(
                 assignEngineer.ApplicationUserId,
-                _localizer[SharedResourcesKeys.NotificationAssignedTitle],
-                _localizer[SharedResourcesKeys.NotificationAssignedBody],
+                _localizer.Bilingual(SharedResourcesKeys.NotificationAssignedTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationAssignedBody),
                 request.Id);
         }
 
@@ -1786,8 +1786,8 @@ public class EngineerRequestService : IEngineerRequestService
             // Notify the request creator that assigned engineer took action
             await _notificationService.SendNotificationToUserAsync(
                 creator,
-                _localizer[SharedResourcesKeys.NotificationAssignedUpdateTitle],
-                _localizer[SharedResourcesKeys.NotificationAssignedUpdateBody],
+                _localizer.Bilingual(SharedResourcesKeys.NotificationAssignedUpdateTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationAssignedUpdateBody),
                 request.Id);
         }
 
@@ -1803,8 +1803,8 @@ public class EngineerRequestService : IEngineerRequestService
                 {
                     await _notificationService.SendNotificationToUserAsync(
                         creatorAppUserId,
-                        _localizer[SharedResourcesKeys.NotificationMissingInfoTitle],
-                        _localizer[SharedResourcesKeys.NotificationMissingInfoBody],
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationMissingInfoTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationMissingInfoBody),
                         request.Id);
                 }
             }
@@ -1823,8 +1823,8 @@ public class EngineerRequestService : IEngineerRequestService
                 {
                     await _notificationService.SendNotificationToUserAsync(
                         creatorAppUserId,
-                        _localizer[SharedResourcesKeys.NotificationReceiptRequiredTitle],
-                        _localizer[SharedResourcesKeys.NotificationReceiptRequiredBody],
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationReceiptRequiredTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationReceiptRequiredBody),
                         request.Id);
                 }
             }
@@ -1959,16 +1959,16 @@ public class EngineerRequestService : IEngineerRequestService
                 {
                     await _notificationService.SendNotificationToUserAsync(
                         creatorUserId,
-                        _localizer[SharedResourcesKeys.NotificationMissingInfoTitle],
-                        transition.Comments ?? _localizer[SharedResourcesKeys.NotificationMissingInfoBody],
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationMissingInfoTitle),
+                        transition.Comments ?? _localizer.Bilingual(SharedResourcesKeys.NotificationMissingInfoBody),
                         request.Id);
                 }
                 else
                 {
                     await _notificationService.SendNotificationToUserAsync(
                         creatorUserId,
-                        _localizer[SharedResourcesKeys.NotificationRequestUpdatedTitle],
-                        _localizer[SharedResourcesKeys.NotificationRequestUpdatedBody], request.Id);
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationRequestUpdatedTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationRequestUpdatedBody), request.Id);
                 }
             }
 
@@ -1983,8 +1983,8 @@ public class EngineerRequestService : IEngineerRequestService
             {
                 await _notificationService.SendNotificationToUserAsync(
                     userId,
-                    _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
-                    _localizer[SharedResourcesKeys.NotificationNewRequestBody],
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationNewRequestTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationNewRequestBody),
                     request.Id);
             }
         }
@@ -2707,8 +2707,8 @@ public class EngineerRequestService : IEngineerRequestService
         {
             await _notificationService.SendNotificationToUserAsync(
                 assignEngineer.ApplicationUserId,
-                _localizer[SharedResourcesKeys.NotificationReassignedTitle],
-                _localizer[SharedResourcesKeys.NotificationReassignedBody],
+                _localizer.Bilingual(SharedResourcesKeys.NotificationReassignedTitle),
+                _localizer.Bilingual(SharedResourcesKeys.NotificationReassignedBody),
                 request.Id);
         }
 
@@ -2740,8 +2740,8 @@ public class EngineerRequestService : IEngineerRequestService
             {
                 await _notificationService.SendNotificationToUserAsync(
                     userId,
-                    _localizer[SharedResourcesKeys.NotificationNewRequestTitle],
-                    _localizer[SharedResourcesKeys.NotificationNewRequestBody],
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationNewRequestTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationNewRequestBody),
                     requestId,
                     departmentId);
             }
@@ -5052,8 +5052,8 @@ public class EngineerRequestService : IEngineerRequestService
             {
                 await _notificationService.SendNotificationToUserAsync(
                     assignedEngineer.ApplicationUserId,
-                    _localizer[SharedResourcesKeys.NotificationPartialReceiptTitle],
-                    _localizer[SharedResourcesKeys.NotificationPartialReceiptBody],
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationPartialReceiptTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationPartialReceiptBody),
                     request.Id);
             }
         }
@@ -5068,8 +5068,8 @@ public class EngineerRequestService : IEngineerRequestService
             {
                 await _notificationService.SendNotificationToUserAsync(
                     assignedEngineer.ApplicationUserId,
-                    _localizer[SharedResourcesKeys.NotificationReceiptConfirmedTitle],
-                    _localizer[SharedResourcesKeys.NotificationReceiptConfirmedBody],
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationReceiptConfirmedTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationReceiptConfirmedBody),
                     request.Id);
             }
         }

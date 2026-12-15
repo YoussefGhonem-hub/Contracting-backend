@@ -1,3 +1,4 @@
+using Contracting.Infrustructure.Extensions.Helpers;
 using Contracting.Domain.Common.Enums;
 using Contracting.Domain.Entities.client;
 using Contracting.Infrustructure.Inteface.business;
@@ -101,8 +102,8 @@ public class TechnicalVariationOrderService : ITechnicalVariationOrderService
             .Select(cp => cp.Client.ApplicationUserId)
             .ToListAsync(cancellationToken);
 
-        var title = _localizer[SharedResourcesKeys.ClientNotificationVariationCreatedTitle].Value;
-        var body = _localizer[SharedResourcesKeys.ClientNotificationVariationCreatedBody].Value;
+        var title = _localizer.Bilingual(SharedResourcesKeys.ClientNotificationVariationCreatedTitle);
+        var body = _localizer.Bilingual(SharedResourcesKeys.ClientNotificationVariationCreatedBody);
 
         foreach (var clientUserId in clientUserIds)
             await _notificationService.SendFanOutNotificationAsync(clientUserId, title, body, entity.Id, null, null, "variation_order");

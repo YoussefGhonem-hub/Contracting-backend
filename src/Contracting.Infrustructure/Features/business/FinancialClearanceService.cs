@@ -16,7 +16,9 @@ using Contracting.Shared.Dtos.MasterDtos.ProjectDtos;
 using Contracting.Shared.Dtos.MasterDtos.StatusDtos;
 using ErrorOr;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using Contracting.Shared.Resources;
 
 namespace Contracting.Infrustructure.Features.business
 {
@@ -27,15 +29,18 @@ namespace Contracting.Infrustructure.Features.business
         private readonly Contracting.Infrustructure.Inteface.Helper.INotificationService _notificationService;
         private readonly ILogger<FinancialClearanceService> _logger;
         private readonly IRequestWorkflowEngine _workflow;
+        private readonly IStringLocalizer<SharedResources> _localizer;
 
         public FinancialClearanceService(
             ApplicationDbContext db,
             Storage.AWS3.Services.IStorageService storageService,
             Contracting.Infrustructure.Inteface.Helper.INotificationService notificationService,
             ILogger<FinancialClearanceService> logger,
-            IRequestWorkflowEngine workflow)
+            IRequestWorkflowEngine workflow,
+            IStringLocalizer<SharedResources> localizer)
         {
             _db = db;
+            _localizer = localizer;
             _storageService = storageService;
             _notificationService = notificationService;
             _logger = logger;
@@ -154,8 +159,8 @@ namespace Contracting.Infrustructure.Features.business
                     {
                         await _notificationService.SendNotificationToUserAsync(
                             teamLeadUserId,
-                            "New Financial Clearance Request",
-                            $"A new financial clearance {clearance.ClearanceNumber} has been submitted.",
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceNewTitle),
+                            _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceNewBody, clearance.ClearanceNumber),
                             clearance.Id,
                             deptId);
                     }
@@ -170,8 +175,8 @@ namespace Contracting.Infrustructure.Features.business
                         foreach (var uid in joinIds.Union(legacyIds).Where(u => u != Guid.Empty).Distinct())
                             await _notificationService.SendNotificationToUserAsync(
                                 uid,
-                                "New Financial Clearance Request",
-                                $"A new financial clearance {clearance.ClearanceNumber} has been submitted.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceNewTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceNewBody, clearance.ClearanceNumber),
                                 clearance.Id,
                                 deptId);
                     }
@@ -365,8 +370,8 @@ namespace Contracting.Infrustructure.Features.business
         private async Task NotifyStageOfResumedClearanceAsync(
             Guid departmentId, Guid clearanceId, string? clearanceNumber)
         {
-            const string title = "Missing information provided";
-            var body = $"The requester has updated financial clearance {clearanceNumber}. It is back with you for review.";
+            var title = _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceResumedTitle);
+            var body = _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceResumedBody, clearanceNumber);
 
             try
             {
@@ -1167,8 +1172,8 @@ namespace Contracting.Infrustructure.Features.business
                         if (newlyAssignedEngineer is not null)
                             await _notificationService.SendNotificationToUserAsync(
                                 newlyAssignedEngineer.ApplicationUserId,
-                                "Financial Clearance Assigned",
-                                $"Financial Clearance {clearance.ClearanceNumber} has been assigned to you.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceAssignedTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceAssignedBody, clearance.ClearanceNumber),
                                 clearance.Id);
                         break;
 
@@ -1178,8 +1183,8 @@ namespace Contracting.Infrustructure.Features.business
                         if (clearance.AssignedTo is not null)
                             await _notificationService.SendNotificationToUserAsync(
                                 clearance.AssignedTo.ApplicationUserId,
-                                "Financial Clearance Resubmitted",
-                                $"Financial Clearance {clearance.ClearanceNumber} has been resubmitted for your review.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceResubmittedTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceResubmittedBody, clearance.ClearanceNumber),
                                 clearance.Id);
                         break;
 
@@ -1187,8 +1192,8 @@ namespace Contracting.Infrustructure.Features.business
                         if (clearance.RequestedBy is not null)
                             await _notificationService.SendNotificationToUserAsync(
                                 clearance.RequestedBy.ApplicationUserId,
-                                "Financial Clearance Approved",
-                                $"Your Financial Clearance {clearance.ClearanceNumber} has been approved.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceApprovedTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceApprovedBody, clearance.ClearanceNumber),
                                 clearance.Id);
 
                         // Fan-out: notify all engineers in departments with NotifyAfterFinancialClearanceApprove in this branch.
@@ -1235,8 +1240,8 @@ namespace Contracting.Infrustructure.Features.business
                                 foreach (var recipientUserId in recipients)
                                     await _notificationService.SendFanOutNotificationAsync(
                                         recipientUserId,
-                                        "Financial Clearance Ready for Processing",
-                                        $"Financial Clearance {clearance.ClearanceNumber} has been approved and is ready for processing.",
+                                        _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReadyTitle),
+                                        _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReadyBody, clearance.ClearanceNumber),
                                         clearance.Id, deptId, null, "FinancialClearance");
                             }
                         }
@@ -1246,8 +1251,8 @@ namespace Contracting.Infrustructure.Features.business
                         if (clearance.RequestedBy is not null)
                             await _notificationService.SendNotificationToUserAsync(
                                 clearance.RequestedBy.ApplicationUserId,
-                                "Financial Clearance Closed",
-                                $"Your Financial Clearance {clearance.ClearanceNumber} has been closed.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceClosedTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceClosedBody, clearance.ClearanceNumber),
                                 clearance.Id);
                         break;
 
@@ -1255,8 +1260,8 @@ namespace Contracting.Infrustructure.Features.business
                         if (clearance.RequestedBy is not null)
                             await _notificationService.SendNotificationToUserAsync(
                                 clearance.RequestedBy.ApplicationUserId,
-                                "Financial Clearance Rejected",
-                                $"Your Financial Clearance {clearance.ClearanceNumber} has been rejected.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceRejectedTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceRejectedBody, clearance.ClearanceNumber),
                                 clearance.Id);
                         break;
 
@@ -1266,8 +1271,8 @@ namespace Contracting.Infrustructure.Features.business
                         if (clearance.RequestedBy is not null)
                             await _notificationService.SendNotificationToUserAsync(
                                 clearance.RequestedBy.ApplicationUserId,
-                                "Financial Clearance Needs More Information",
-                                $"Financial Clearance {clearance.ClearanceNumber} needs more information before it can proceed.",
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceMissingInfoTitle),
+                                _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceMissingInfoBody, clearance.ClearanceNumber),
                                 clearance.Id);
                         break;
                 }
@@ -1402,8 +1407,8 @@ namespace Contracting.Infrustructure.Features.business
             {
                 await _notificationService.SendNotificationToUserAsync(
                     newAssignee.ApplicationUserId,
-                    "Financial Clearance Request Reassigned",
-                    $"Request {clearance.ClearanceNumber} has been reassigned to you.",
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReassignedTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReassignedBody, clearance.ClearanceNumber),
                     id);
             }
             catch (Exception ex)
