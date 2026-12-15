@@ -472,4 +472,142 @@
   <data name="ClientNotificationDrawingUploadedBody" xml:space="preserve">
     <value>تم رفع مخطط جديد لمشروعك.</value>
   </data>
+  <data name="NotificationFinancialClearanceNewTitle" xml:space="preserve">
+    <value>طلب تسوية مالية جديد</value>
+  </data>
+  <data name="NotificationFinancialClearanceNewBody" xml:space="preserve">
+    <value>تم تقديم تسوية مالية جديدة رقم {0}.</value>
+  </data>
+  <data name="NotificationFinancialClearanceResumedTitle" xml:space="preserve">
+    <value>تم استكمال المعلومات الناقصة</value>
+  </data>
+  <data name="NotificationFinancialClearanceResumedBody" xml:space="preserve">
+    <value>قام مقدم الطلب بتحديث التسوية المالية {0}، وعادت إليك للمراجعة.</value>
+  </data>
+  <data name="NotificationFinancialClearanceAssignedTitle" xml:space="preserve">
+    <value>تم إسناد تسوية مالية لك</value>
+  </data>
+  <data name="NotificationFinancialClearanceAssignedBody" xml:space="preserve">
+    <value>تم إسناد التسوية المالية {0} إليك.</value>
+  </data>
+  <data name="NotificationFinancialClearanceResubmittedTitle" xml:space="preserve">
+    <value>تمت إعادة تقديم التسوية المالية</value>
+  </data>
+  <data name="NotificationFinancialClearanceResubmittedBody" xml:space="preserve">
+    <value>تمت إعادة تقديم التسوية المالية {0} لمراجعتك.</value>
+  </data>
+  <data name="NotificationFinancialClearanceApprovedTitle" xml:space="preserve">
+    <value>تم اعتماد التسوية المالية</value>
+  </data>
+  <data name="NotificationFinancialClearanceApprovedBody" xml:space="preserve">
+    <value>تم اعتماد التسوية المالية الخاصة بك رقم {0}.</value>
+  </data>
+  <data name="NotificationFinancialClearanceReadyTitle" xml:space="preserve">
+    <value>التسوية المالية جاهزة للمعالجة</value>
+  </data>
+  <data name="NotificationFinancialClearanceReadyBody" xml:space="preserve">
+    <value>تم اعتماد التسوية المالية {0} وهي جاهزة للمعالجة.</value>
+  </data>
+  <data name="NotificationFinancialClearanceClosedTitle" xml:space="preserve">
+    <value>تم إغلاق التسوية المالية</value>
+  </data>
+  <data name="NotificationFinancialClearanceClosedBody" xml:space="preserve">
+    <value>تم إغلاق التسوية المالية الخاصة بك رقم {0}.</value>
+  </data>
+  <data name="NotificationFinancialClearanceRejectedTitle" xml:space="preserve">
+    <value>تم رفض التسوية المالية</value>
+  </data>
+  <data name="NotificationFinancialClearanceRejectedBody" xml:space="preserve">
+    <value>تم رفض التسوية المالية الخاصة بك رقم {0}.</value>
+  </data>
+  <data name="NotificationFinancialClearanceMissingInfoTitle" xml:space="preserve">
+    <value>التسوية المالية تحتاج إلى معلومات إضافية</value>
+  </data>
+  <data name="NotificationFinancialClearanceMissingInfoBody" xml:space="preserve">
+    <value>التسوية المالية {0} تحتاج إلى معلومات إضافية قبل أن تتمكن من المتابعة.</value>
+  </data>
+  <data name="NotificationFinancialClearanceReassignedTitle" xml:space="preserve">
+    <value>تمت إعادة إسناد طلب تسوية مالية</value>
+  </data>
+  <data name="NotificationFinancialClearanceReassignedBody" xml:space="preserve">
+    <value>تمت إعادة إسناد الطلب {0} إليك.</value>
+  </data>
+  <data name="NotificationLaborAttendanceNewTitle" xml:space="preserve">
+    <value>طلب حضور عمالة جديد</value>
+  </data>
+  <data name="NotificationLaborAttendanceNewBody" xml:space="preserve">
+    <value>تم تقديم طلب حضور عمالة جديد رقم {0}.</value>
+  </data>
+  <data name="NotificationLaborAttendanceUpdatedTitle" xml:space="preserve">
+    <value>تم تحديث طلب حضور العمالة</value>
+  </data>
+  <data name="NotificationLaborAttendanceUpdatedBody" xml:space="preserve">
+    <value>تم تحديث الطلب {0} بالمعلومات الناقصة التي طلبتها وهو جاهز للمراجعة.</value>
+  </data>
+  <data name="NotificationLaborAttendanceAssignedTitle" xml:space="preserve">
+    <value>تم إسناد طلب حضور عمالة لك</value>
+  </data>
+  <data name="NotificationLaborAttendanceAssignedBody" xml:space="preserve">
+    <value>تم إسناد الطلب {0} إليك للمراجعة.</value>
+  </data>
+  <data name="NotificationLaborAttendanceValidatedTitle" xml:space="preserve">
+    <value>تم اعتماد طلب حضور العمالة</value>
+  </data>
+  <data name="NotificationLaborAttendanceValidatedBody" xml:space="preserve">
+    <value>تم اعتماد طلبك رقم {0}.</value>
+  </data>
+  <data name="NotificationLaborAttendanceReadyTitle" xml:space="preserve">
+    <value>طلب حضور العمالة جاهز للمعالجة</value>
+  </data>
+  <data name="NotificationLaborAttendanceReadyBody" xml:space="preserve">
+    <value>تم اعتماد طلب العمالة {0} وهو جاهز للمعالجة.</value>
+  </data>
+  <data name="NotificationLaborAttendanceRejectedTitle" xml:space="preserve">
+    <value>تم رفض طلب حضور العمالة</value>
+  </data>
+  <data name="NotificationLaborAttendanceRejectedBody" xml:space="preserve">
+    <value>تم رفض طلبك رقم {0}. {1}</value>
+  </data>
+  <data name="NotificationLaborAttendanceMissingInfoTitle" xml:space="preserve">
+    <value>طلب حضور العمالة - معلومات ناقصة</value>
+  </data>
+  <data name="NotificationLaborAttendanceMissingInfoBody" xml:space="preserve">
+    <value>طلبك رقم {0} يحتاج إلى معلومات إضافية. {1}</value>
+  </data>
+  <data name="NotificationLaborAttendanceReassignedTitle" xml:space="preserve">
+    <value>تمت إعادة إسناد طلب حضور عمالة</value>
+  </data>
+  <data name="NotificationLaborAttendanceReassignedBody" xml:space="preserve">
+    <value>تمت إعادة إسناد الطلب {0} إليك.</value>
+  </data>
+  <data name="NotificationTransferAssignedTitle" xml:space="preserve">
+    <value>تم إسناد طلب نقل لك</value>
+  </data>
+  <data name="NotificationTransferAssignedBody" xml:space="preserve">
+    <value>تم إسناد طلب النقل {0} إليك.</value>
+  </data>
+  <data name="NotificationChatAddedToGroupTitle" xml:space="preserve">
+    <value>تمت إضافتك إلى مجموعة محادثة</value>
+  </data>
+  <data name="NotificationChatAddedToGroupBody" xml:space="preserve">
+    <value>تمت إضافتك إلى مجموعة المحادثة: {0}</value>
+  </data>
+  <data name="NotificationChatDefaultGroupName" xml:space="preserve">
+    <value>مجموعة المحادثة</value>
+  </data>
+  <data name="NotificationChatImageSent" xml:space="preserve">
+    <value>📷 أرسل صورة</value>
+  </data>
+  <data name="NotificationVariationOrderApprovedTitle" xml:space="preserve">
+    <value>تم اعتماد أمر التغيير</value>
+  </data>
+  <data name="NotificationVariationOrderApprovedBody" xml:space="preserve">
+    <value>تم اعتماد أمر التغيير رقم {0} "{1}" من قبل العميل.</value>
+  </data>
+  <data name="NotificationVariationOrderRejectedTitle" xml:space="preserve">
+    <value>تم رفض أمر التغيير</value>
+  </data>
+  <data name="NotificationVariationOrderRejectedBody" xml:space="preserve">
+    <value>تم رفض أمر التغيير رقم {0} "{1}" من قبل العميل.</value>
+  </data>
 </root>

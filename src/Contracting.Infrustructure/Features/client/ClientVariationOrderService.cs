@@ -1,10 +1,13 @@
 using Contracting.Domain.Common.Enums;
+using Contracting.Infrustructure.Extensions.Helpers;
 using Contracting.Infrustructure.Inteface.client;
 using Contracting.Infrustructure.Inteface.Helper;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.CurrentUser;
 using Contracting.Shared.Dtos.ClientDtos.VariationOrderDtos;
+using Contracting.Shared.Resources;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 using Storage.AWS3.Services;
 
 namespace Contracting.Infrustructure.Features.client;
@@ -14,10 +17,12 @@ public class ClientVariationOrderService : IClientVariationOrderService
     private readonly ApplicationDbContext _db;
     private readonly IStorageService _storage;
     private readonly INotificationService _notificationService;
+    private readonly IStringLocalizer<SharedResources> _localizer;
 
-    public ClientVariationOrderService(ApplicationDbContext db, IStorageService storage, INotificationService notificationService)
+    public ClientVariationOrderService(ApplicationDbContext db, IStorageService storage, INotificationService notificationService, IStringLocalizer<SharedResources> localizer)
     {
         _db = db;
+        _localizer = localizer;
         _storage = storage;
         _notificationService = notificationService;
     }
@@ -103,8 +108,8 @@ public class ClientVariationOrderService : IClientVariationOrderService
                 .FirstOrDefaultAsync(cancellationToken);
             if (engineerUserId != Guid.Empty)
                 await _notificationService.SendFanOutNotificationAsync(engineerUserId,
-                    "Variation Order Approved",
-                    $"Variation Order #{vo.VONumber} \"{vo.Title}\" has been approved by the client.",
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationVariationOrderApprovedTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationVariationOrderApprovedBody, vo.VONumber, vo.Title),
                     vo.Id, null, null, "variation_order");
         }
 
@@ -138,8 +143,8 @@ public class ClientVariationOrderService : IClientVariationOrderService
                 .FirstOrDefaultAsync(cancellationToken);
             if (engineerUserId != Guid.Empty)
                 await _notificationService.SendFanOutNotificationAsync(engineerUserId,
-                    "Variation Order Rejected",
-                    $"Variation Order #{vo.VONumber} \"{vo.Title}\" has been rejected by the client.",
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationVariationOrderRejectedTitle),
+                    _localizer.Bilingual(SharedResourcesKeys.NotificationVariationOrderRejectedBody, vo.VONumber, vo.Title),
                     vo.Id, null, null, "variation_order");
         }
 

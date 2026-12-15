@@ -9,6 +9,10 @@ namespace Contracting.Domain.Entities.helper
         public string? Token { get; set; }
         public string Title { get; set; } = default!;
         public string Body { get; set; } = default!;
+        // Arabic forms of Title/Body (Title/Body hold English). Null for rows written before
+        // notifications were stored in both languages - readers then fall back to Title/Body.
+        public string? TitleAr { get; set; }
+        public string? BodyAr { get; set; }
         public bool IsSent { get; set; }
         public bool IsRead { get; set; }
         public DateTimeOffset? ReadAt { get; set; }

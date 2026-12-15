@@ -69,6 +69,10 @@ namespace Contracting.Infrustructure.Features.Helper
                 .Where(t => t.FcmToken == fcmToken && t.UserId != currentUserId)
                 .ExecuteDeleteAsync();
 
+            // The language the app is in right now (Accept-Language of this request). Pushes to
+            // this device are sent in it, and the client re-registers when the user switches.
+            var language = NotificationText.CurrentLanguage;
+
             // Check including soft-deleted rows so we can restore instead of inserting a duplicate.
             var existing = await _db.userDeviceTokens
                 .IgnoreQueryFilters()
@@ -79,7 +83,8 @@ namespace Contracting.Infrustructure.Features.Helper
                 _db.userDeviceTokens.Add(new UserDeviceToken
                 {
                     UserId = currentUserId,
-                    FcmToken = fcmToken
+                    FcmToken = fcmToken,
+                    Language = language
                 });
                 await _db.SaveChangesAsync();
                 return true;
@@ -92,11 +97,13 @@ namespace Contracting.Infrustructure.Features.Helper
                 existing.IsDeleted = false;
                 existing.DeletedDate = null;
                 existing.DeletedBy = null;
-                await _db.SaveChangesAsync();
-                return true;
             }
 
-            return false;
+            // Already registered: re-registering is how the client reports a language switch (and
+            // its periodic refresh), so this is a success, not a failure.
+            existing.Language = language;
+            await _db.SaveChangesAsync();
+            return true;
         }
 
         public async Task<bool> RemoveToken(string token)
@@ -251,13 +258,23 @@ namespace Contracting.Infrustructure.Features.Helper
             }
         }
 
-        public async Task SendNotificationToUserAsync(Guid userId, string title, string body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null)
+        public Task SendNotificationToUserAsync(Guid userId, NotificationText title, NotificationText body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null)
+            => SendToUserAsync(userId, title, body, requestId, departmentId, chatGroupId, type, skipActingUser: true);
+
+        public Task SendFanOutNotificationAsync(Guid userId, NotificationText title, NotificationText body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null)
+            // NOTE: intentionally no self-notification guard here — department fan-out notifications
+            // must reach every member including the team lead who triggered the status change.
+            => SendToUserAsync(userId, title, body, requestId, departmentId, chatGroupId, type, skipActingUser: false);
+
+        private async Task SendToUserAsync(Guid userId, NotificationText title, NotificationText body, Guid? requestId, Guid? departmentId, Guid? chatGroupId, string? type, bool skipActingUser)
         {
             if (userId == Guid.Empty)
                 return;
 
+            var hasActingUser = Guid.TryParse(CurrentUser.UserId, out var actingUserId) && actingUserId != Guid.Empty;
+
             // Never notify the user who triggered the action about their own action.
-            if (Guid.TryParse(CurrentUser.UserId, out var actingUserId) && actingUserId == userId)
+            if (skipActingUser && hasActingUser && actingUserId == userId)
                 return;
 
             // Resolve the EngineerId from the ApplicationUserId
@@ -266,16 +283,20 @@ namespace Contracting.Infrustructure.Features.Helper
                 .Select(e => (Guid?)e.Id)
                 .FirstOrDefaultAsync();
 
-            var tokens = await _db.userDeviceTokens
-                .Where(t => t.UserId == userId)
-                .Select(t => t.FcmToken)
-                .Distinct()
-                .ToListAsync();
+            // Each device carries the language its app was in when it registered, so a user with
+            // an Arabic phone and an English browser gets each push in the right language.
+            var devices = (await _db.userDeviceTokens
+                    .Where(t => t.UserId == userId)
+                    .Select(t => new { t.FcmToken, t.Language })
+                    .ToListAsync())
+                .GroupBy(t => t.FcmToken)
+                .Select(g => g.First())
+                .ToList();
 
             // Defensive: never push to a token that is also registered to the acting user — that
             // token is physically the sender's device, so pushing to it would notify the sender of
             // their own action. (GenerateToken keeps tokens single-owner; this guards stale data.)
-            if (actingUserId != Guid.Empty)
+            if (skipActingUser && hasActingUser)
             {
                 var actingUserTokens = await _db.userDeviceTokens
                     .Where(t => t.UserId == actingUserId)
@@ -283,7 +304,7 @@ namespace Contracting.Infrustructure.Features.Helper
                     .ToListAsync();
 
                 if (actingUserTokens.Count > 0)
-                    tokens = tokens.Where(t => !actingUserTokens.Contains(t)).ToList();
+                    devices = devices.Where(d => !actingUserTokens.Contains(d.FcmToken)).ToList();
             }
 
             // Create exactly ONE NotificationLog row for this logical notification, regardless of how
@@ -297,11 +318,15 @@ namespace Contracting.Infrustructure.Features.Helper
             // the "my notifications" list is this row's reader, and a user who simply hasn't opened the
             // mobile app yet (or is web-only) still needs to see they were notified - a push failure is
             // not a reason to make the notification invisible everywhere.
+            //
+            // Both languages are stored; the list endpoints pick one per reader (see ApplyLanguage).
             var notificationLog = new NotificationLog
             {
                 UserId = userId,
-                Title = title,
-                Body = body,
+                Title = title.En,
+                Body = body.En,
+                TitleAr = title.Ar,
+                BodyAr = body.Ar,
                 IsSent = false,
                 EngineerId = engineerId,
                 DepartmentId = departmentId,
@@ -313,21 +338,21 @@ namespace Contracting.Infrustructure.Features.Helper
             _db.NotificationLogs.Add(notificationLog);
             await _db.SaveChangesAsync();
 
-            if (tokens.Count == 0)
+            if (devices.Count == 0)
             {
                 _logger.LogWarning("No FCM tokens for userId {UserId} — notification logged but not pushed to Firebase.", userId);
                 return;
             }
 
             // enqueue a background job per token
-            foreach (var token in tokens)
+            foreach (var device in devices)
             {
                 var notification = new PushNotificationDto
                 {
-                    Token = token,
+                    Token = device.FcmToken,
                     UserId = userId,
-                    Title = title,
-                    Body = body,
+                    Title = title.For(device.Language),
+                    Body = body.For(device.Language),
                     EngineerId = engineerId?.ToString(),
                     RequestId = requestId?.ToString(),
                     DepartmentId = departmentId?.ToString(),
@@ -352,72 +377,16 @@ namespace Contracting.Infrustructure.Features.Helper
             }
         }
 
-        public async Task SendFanOutNotificationAsync(Guid userId, string title, string body, Guid? requestId = null, Guid? departmentId = null, Guid? chatGroupId = null, string? type = null)
+        /// <summary>
+        /// Shows a stored notification in the language of the current request (the reader's app
+        /// language). Rows written before both languages were stored have no Arabic text and keep
+        /// the text they were written with.
+        /// </summary>
+        private static void ApplyLanguage(GetNotificationDto dto, NotificationLog log)
         {
-            if (userId == Guid.Empty)
-                return;
-
-            // NOTE: intentionally no self-notification guard here — department fan-out notifications
-            // must reach every member including the team lead who triggered the status change.
-
-            var engineerId = await _db.Engineers
-                .Where(e => e.ApplicationUserId == userId)
-                .Select(e => (Guid?)e.Id)
-                .FirstOrDefaultAsync();
-
-            var tokens = await _db.userDeviceTokens
-                .Where(t => t.UserId == userId)
-                .Select(t => t.FcmToken)
-                .Distinct()
-                .ToListAsync();
-
-            var notificationLog = new NotificationLog
-            {
-                UserId = userId,
-                Title = title,
-                Body = body,
-                IsSent = false,
-                EngineerId = engineerId,
-                DepartmentId = departmentId,
-                RequestId = requestId,
-                ChatGroupId = chatGroupId,
-                Type = type,
-                SentAt = Contracting.Shared.Common.DateTimeHelper.Now
-            };
-            _db.NotificationLogs.Add(notificationLog);
-            await _db.SaveChangesAsync();
-
-            if (tokens.Count == 0)
-            {
-                _logger.LogWarning("No FCM tokens for userId {UserId} — notification logged but not pushed to Firebase.", userId);
-                return;
-            }
-
-            foreach (var token in tokens)
-            {
-                var notification = new PushNotificationDto
-                {
-                    Token = token,
-                    UserId = userId,
-                    Title = title,
-                    Body = body,
-                    EngineerId = engineerId?.ToString(),
-                    RequestId = requestId?.ToString(),
-                    DepartmentId = departmentId?.ToString(),
-                    ChatGroupId = chatGroupId?.ToString(),
-                    Type = type,
-                    NotificationLogId = notificationLog.Id
-                };
-                try
-                {
-                    _backgroundJobClient.Enqueue<NotificationService>(svc => svc.SendAsync(notification));
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Failed to enqueue fan-out notification job");
-                    await LogNotificationAsync(notification, false, ex.Message);
-                }
-            }
+            var language = NotificationText.CurrentLanguage;
+            dto.Title = new NotificationText(log.Title, log.TitleAr ?? log.Title).For(language);
+            dto.Body = new NotificationText(log.Body, log.BodyAr ?? log.Body).For(language);
         }
 
         public async Task<PaginatedList<GetNotificationDto>> GetNotificationsByEngineerAsync(Guid engineerId, NotificationFilterDto filter)
@@ -461,6 +430,7 @@ namespace Contracting.Infrustructure.Features.Helper
             var dtos = notifications.Select(n =>
             {
                 var dto = _mapper.Map<GetNotificationDto>(n);
+                ApplyLanguage(dto, n);
                 dto.EngineerName = n.Engineer != null
                     ? $"{n.Engineer.nameEn} / {n.Engineer.nameAr}"
                     : null;
@@ -490,6 +460,7 @@ namespace Contracting.Infrustructure.Features.Helper
                 return null!;
 
             var dto = _mapper.Map<GetNotificationDto>(notification);
+            ApplyLanguage(dto, notification);
             dto.EngineerName = notification.Engineer != null
                 ? $"{notification.Engineer.nameEn} / {notification.Engineer.nameAr}"
                 : null;
@@ -599,6 +570,7 @@ namespace Contracting.Infrustructure.Features.Helper
             var dtos = notifications.Select(n =>
             {
                 var dto = _mapper.Map<GetNotificationDto>(n);
+                ApplyLanguage(dto, n);
                 dto.EngineerName = n.Engineer != null
                     ? $"{n.Engineer.nameEn} / {n.Engineer.nameAr}"
                     : null;

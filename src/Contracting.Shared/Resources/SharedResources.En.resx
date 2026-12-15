@@ -474,4 +474,142 @@
   <data name="ClientNotificationDrawingUploadedBody" xml:space="preserve">
     <value>A new drawing has been uploaded for your project.</value>
   </data>
+  <data name="NotificationFinancialClearanceNewTitle" xml:space="preserve">
+    <value>New Financial Clearance Request</value>
+  </data>
+  <data name="NotificationFinancialClearanceNewBody" xml:space="preserve">
+    <value>A new financial clearance {0} has been submitted.</value>
+  </data>
+  <data name="NotificationFinancialClearanceResumedTitle" xml:space="preserve">
+    <value>Missing information provided</value>
+  </data>
+  <data name="NotificationFinancialClearanceResumedBody" xml:space="preserve">
+    <value>The requester has updated financial clearance {0}. It is back with you for review.</value>
+  </data>
+  <data name="NotificationFinancialClearanceAssignedTitle" xml:space="preserve">
+    <value>Financial Clearance Assigned</value>
+  </data>
+  <data name="NotificationFinancialClearanceAssignedBody" xml:space="preserve">
+    <value>Financial Clearance {0} has been assigned to you.</value>
+  </data>
+  <data name="NotificationFinancialClearanceResubmittedTitle" xml:space="preserve">
+    <value>Financial Clearance Resubmitted</value>
+  </data>
+  <data name="NotificationFinancialClearanceResubmittedBody" xml:space="preserve">
+    <value>Financial Clearance {0} has been resubmitted for your review.</value>
+  </data>
+  <data name="NotificationFinancialClearanceApprovedTitle" xml:space="preserve">
+    <value>Financial Clearance Approved</value>
+  </data>
+  <data name="NotificationFinancialClearanceApprovedBody" xml:space="preserve">
+    <value>Your Financial Clearance {0} has been approved.</value>
+  </data>
+  <data name="NotificationFinancialClearanceReadyTitle" xml:space="preserve">
+    <value>Financial Clearance Ready for Processing</value>
+  </data>
+  <data name="NotificationFinancialClearanceReadyBody" xml:space="preserve">
+    <value>Financial Clearance {0} has been approved and is ready for processing.</value>
+  </data>
+  <data name="NotificationFinancialClearanceClosedTitle" xml:space="preserve">
+    <value>Financial Clearance Closed</value>
+  </data>
+  <data name="NotificationFinancialClearanceClosedBody" xml:space="preserve">
+    <value>Your Financial Clearance {0} has been closed.</value>
+  </data>
+  <data name="NotificationFinancialClearanceRejectedTitle" xml:space="preserve">
+    <value>Financial Clearance Rejected</value>
+  </data>
+  <data name="NotificationFinancialClearanceRejectedBody" xml:space="preserve">
+    <value>Your Financial Clearance {0} has been rejected.</value>
+  </data>
+  <data name="NotificationFinancialClearanceMissingInfoTitle" xml:space="preserve">
+    <value>Financial Clearance Needs More Information</value>
+  </data>
+  <data name="NotificationFinancialClearanceMissingInfoBody" xml:space="preserve">
+    <value>Financial Clearance {0} needs more information before it can proceed.</value>
+  </data>
+  <data name="NotificationFinancialClearanceReassignedTitle" xml:space="preserve">
+    <value>Financial Clearance Request Reassigned</value>
+  </data>
+  <data name="NotificationFinancialClearanceReassignedBody" xml:space="preserve">
+    <value>Request {0} has been reassigned to you.</value>
+  </data>
+  <data name="NotificationLaborAttendanceNewTitle" xml:space="preserve">
+    <value>New Labor Attendance Request</value>
+  </data>
+  <data name="NotificationLaborAttendanceNewBody" xml:space="preserve">
+    <value>A new labor attendance request {0} has been submitted.</value>
+  </data>
+  <data name="NotificationLaborAttendanceUpdatedTitle" xml:space="preserve">
+    <value>Labor Attendance Request Updated</value>
+  </data>
+  <data name="NotificationLaborAttendanceUpdatedBody" xml:space="preserve">
+    <value>Request {0} was updated with the missing information you requested and is ready for review.</value>
+  </data>
+  <data name="NotificationLaborAttendanceAssignedTitle" xml:space="preserve">
+    <value>Labor Attendance Request Assigned</value>
+  </data>
+  <data name="NotificationLaborAttendanceAssignedBody" xml:space="preserve">
+    <value>Request {0} has been assigned to you for review.</value>
+  </data>
+  <data name="NotificationLaborAttendanceValidatedTitle" xml:space="preserve">
+    <value>Labor Attendance Request Validated</value>
+  </data>
+  <data name="NotificationLaborAttendanceValidatedBody" xml:space="preserve">
+    <value>Your request {0} has been validated.</value>
+  </data>
+  <data name="NotificationLaborAttendanceReadyTitle" xml:space="preserve">
+    <value>Labor Attendance Request Ready for Processing</value>
+  </data>
+  <data name="NotificationLaborAttendanceReadyBody" xml:space="preserve">
+    <value>Labor request {0} has been validated and is ready for processing.</value>
+  </data>
+  <data name="NotificationLaborAttendanceRejectedTitle" xml:space="preserve">
+    <value>Labor Attendance Request Rejected</value>
+  </data>
+  <data name="NotificationLaborAttendanceRejectedBody" xml:space="preserve">
+    <value>Your request {0} has been rejected. {1}</value>
+  </data>
+  <data name="NotificationLaborAttendanceMissingInfoTitle" xml:space="preserve">
+    <value>Labor Attendance Request - Missing Information</value>
+  </data>
+  <data name="NotificationLaborAttendanceMissingInfoBody" xml:space="preserve">
+    <value>Your request {0} requires additional information. {1}</value>
+  </data>
+  <data name="NotificationLaborAttendanceReassignedTitle" xml:space="preserve">
+    <value>Labor Attendance Request Reassigned</value>
+  </data>
+  <data name="NotificationLaborAttendanceReassignedBody" xml:space="preserve">
+    <value>Request {0} has been reassigned to you.</value>
+  </data>
+  <data name="NotificationTransferAssignedTitle" xml:space="preserve">
+    <value>Transfer Request Assigned</value>
+  </data>
+  <data name="NotificationTransferAssignedBody" xml:space="preserve">
+    <value>Transfer request {0} has been assigned to you.</value>
+  </data>
+  <data name="NotificationChatAddedToGroupTitle" xml:space="preserve">
+    <value>Added to Chat Group</value>
+  </data>
+  <data name="NotificationChatAddedToGroupBody" xml:space="preserve">
+    <value>You have been added to the chat group: {0}</value>
+  </data>
+  <data name="NotificationChatDefaultGroupName" xml:space="preserve">
+    <value>Chat Group</value>
+  </data>
+  <data name="NotificationChatImageSent" xml:space="preserve">
+    <value>📷 Sent an image</value>
+  </data>
+  <data name="NotificationVariationOrderApprovedTitle" xml:space="preserve">
+    <value>Variation Order Approved</value>
+  </data>
+  <data name="NotificationVariationOrderApprovedBody" xml:space="preserve">
+    <value>Variation Order #{0} "{1}" has been approved by the client.</value>
+  </data>
+  <data name="NotificationVariationOrderRejectedTitle" xml:space="preserve">
+    <value>Variation Order Rejected</value>
+  </data>
+  <data name="NotificationVariationOrderRejectedBody" xml:space="preserve">
+    <value>Variation Order #{0} "{1}" has been rejected by the client.</value>
+  </data>
 </root>

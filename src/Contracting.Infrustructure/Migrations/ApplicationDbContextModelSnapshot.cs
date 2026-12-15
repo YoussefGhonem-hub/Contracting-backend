@@ -3476,6 +3476,10 @@ namespace Contracting.Infrustructure.Migrations
                         .HasMaxLength(1000)
                         .HasColumnType("nvarchar(1000)");
 
+                    b.Property<string>("BodyAr")
+                        .HasMaxLength(1000)
+                        .HasColumnType("nvarchar(1000)");
+
                     b.Property<Guid?>("ChatGroupId")
                         .HasColumnType("uniqueidentifier");
 
@@ -3531,6 +3535,10 @@ namespace Contracting.Infrustructure.Migrations
 
                     b.Property<string>("Title")
                         .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("nvarchar(255)");
+
+                    b.Property<string>("TitleAr")
                         .HasMaxLength(255)
                         .HasColumnType("nvarchar(255)");
 
@@ -3654,6 +3662,10 @@ namespace Contracting.Infrustructure.Migrations
 
                     b.Property<bool>("IsDeleted")
                         .HasColumnType("bit");
+
+                    b.Property<string>("Language")
+                        .HasMaxLength(10)
+                        .HasColumnType("nvarchar(10)");
 
                     b.Property<Guid?>("ModifiedBy")
                         .HasColumnType("uniqueidentifier");

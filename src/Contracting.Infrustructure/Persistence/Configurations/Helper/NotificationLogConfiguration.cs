@@ -26,6 +26,12 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Helper
                 .IsRequired()
                 .HasMaxLength(1000);
 
+            builder.Property(x => x.TitleAr)
+                .HasMaxLength(255);
+
+            builder.Property(x => x.BodyAr)
+                .HasMaxLength(1000);
+
             builder.Property(x => x.IsSent)
                 .IsRequired()
                 .HasDefaultValue(false);

@@ -1,14 +1,17 @@
 using Contracting.Domain.Common.Enums;
 using Contracting.Domain.Entities.client;
+using Contracting.Infrustructure.Extensions.Helpers;
 using Contracting.Infrustructure.Inteface.client;
 using Contracting.Infrustructure.Inteface.Helper;
 using Contracting.Infrustructure.Persistence;
 using Contracting.Shared.Common;
 using Contracting.Shared.CurrentUser;
 using Contracting.Shared.Dtos.ClientDtos.ChatDtos;
+using Contracting.Shared.Resources;
 using Contracting.Shared.Storage;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Storage.AWS3.Services;
@@ -23,6 +26,7 @@ public class ChatService : IChatService
     private readonly Features.Firebase.FirebaseOptions _firebaseOptions;
     private readonly INotificationService _notificationService;
     private readonly ILogger<ChatService> _logger;
+    private readonly IStringLocalizer<SharedResources> _localizer;
 
     public ChatService(
         ApplicationDbContext db,
@@ -30,9 +34,11 @@ public class ChatService : IChatService
         IFirebaseService firebase,
         IOptions<Features.Firebase.FirebaseOptions> firebaseOptions,
         INotificationService notificationService,
-        ILogger<ChatService> logger)
+        ILogger<ChatService> logger,
+        IStringLocalizer<SharedResources> localizer)
     {
         _db = db;
+        _localizer = localizer;
         _storage = storage;
         _firebase = firebase;
         _firebaseOptions = firebaseOptions.Value;
@@ -239,11 +245,10 @@ public class ChatService : IChatService
 
         await _db.SaveChangesAsync(cancellationToken);
 
-        var groupName = group.Name ?? group.Project?.nameEn ?? "Chat Group";
         await _notificationService.SendNotificationToUserAsync(
             userId,
-            "Added to Chat Group",
-            $"You have been added to the chat group: {groupName}");
+            _localizer.Bilingual(SharedResourcesKeys.NotificationChatAddedToGroupTitle),
+            _localizer.Bilingual(SharedResourcesKeys.NotificationChatAddedToGroupBody, GroupDisplayName(group)));
 
         return true;
     }
@@ -402,7 +407,9 @@ public class ChatService : IChatService
         }
 
         var senderName = sender?.FullName ?? sender?.Email ?? "Someone";
-        var preview = msgType == ChatMessageType.Image ? "📷 Sent an image" : $"📎 {file.FileName}";
+        NotificationText preview = msgType == ChatMessageType.Image
+            ? _localizer.Bilingual(SharedResourcesKeys.NotificationChatImageSent)
+            : $"📎 {file.FileName}";
         await NotifyGroupMembersAsync(groupId, senderId, senderName, preview, cancellationToken);
 
         return new GetChatMessageDto
@@ -632,8 +639,20 @@ public class ChatService : IChatService
     // Helpers
     // -------------------------------------------------------------------------
 
+    /// <summary>The group's name, or its project's name in each language, for notifications.</summary>
+    private NotificationText GroupDisplayName(ChatGroup group)
+    {
+        if (group.Name is not null)
+            return group.Name;
+
+        var fallback = _localizer.Bilingual(SharedResourcesKeys.NotificationChatDefaultGroupName);
+        return new NotificationText(
+            group.Project?.nameEn ?? fallback.En,
+            group.Project?.nameAr ?? group.Project?.nameEn ?? fallback.Ar);
+    }
+
     private async Task NotifyGroupMembersAsync(
-        Guid groupId, Guid senderId, string senderName, string messagePreview, CancellationToken cancellationToken)
+        Guid groupId, Guid senderId, string senderName, NotificationText messagePreview, CancellationToken cancellationToken)
     {
         var group = await _db.ChatGroups
             .Include(g => g.Members)
@@ -643,7 +662,10 @@ public class ChatService : IChatService
 
         if (group is null) return;
 
-        var groupName = group.Name ?? group.Project?.nameEn ?? "Chat Group";
+        var groupName = GroupDisplayName(group);
+        var body = new NotificationText(
+            $"{senderName}: {messagePreview.En}",
+            $"{senderName}: {messagePreview.Ar}");
         var otherMembers = group.Members
             .Where(m => m.ApplicationUserId != senderId)
             .Select(m => m.ApplicationUserId)
@@ -654,7 +676,7 @@ public class ChatService : IChatService
             _notificationService.SendNotificationToUserAsync(
                 userId,
                 groupName,
-                $"{senderName}: {messagePreview}",
+                body,
                 chatGroupId: groupId,
                 type: "Chat"));
 

@@ -1,3 +1,4 @@
+using Contracting.Infrustructure.Extensions.Helpers;
 using Contracting.API.Controllers.Shared;
 using Contracting.Application.Features.Business.ClientContent.Command.UpdateMonthlyReport;
 using Contracting.Application.Features.Business.ClientContent.Command.UpdateSchedule;
@@ -55,8 +56,8 @@ public class ClientContentManagementController : APIBaseController
             .Select(cp => cp.Client.ApplicationUserId)
             .ToListAsync(ct);
 
-        var title = _localizer[titleKey].Value;
-        var body = _localizer[bodyKey].Value;
+        var title = _localizer.Bilingual(titleKey);
+        var body = _localizer.Bilingual(bodyKey);
 
         foreach (var userId in clientUserIds)
         {
