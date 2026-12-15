@@ -10,6 +10,14 @@ namespace Contracting.Domain.Entities.business
         public Guid LaborAttendanceRequestId { get; set; }
         public LaborAttendanceRequest? LaborAttendanceRequest { get; set; }
         public string? Name { get; set; }
+
+        /// <summary>
+        /// BOQ / cost item code the worker's day is charged to — "كود البند". Optional: rows
+        /// written before this existed have none, and a site that does not code its labour can
+        /// keep leaving it out. Same field as <see cref="TransferRequestItem.ItemCode"/>.
+        /// </summary>
+        public string? ItemCode { get; set; }
+
         public string? JobTitle { get; set; }
         public WorkerAttendanceStatus AttendanceStatus { get; set; }
         public decimal DailyRate { get; set; }

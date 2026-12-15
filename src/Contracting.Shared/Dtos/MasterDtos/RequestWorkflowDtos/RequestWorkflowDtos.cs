@@ -46,11 +46,23 @@ namespace Contracting.Shared.Dtos.MasterDtos.RequestWorkflowDtos
         public int Sequence { get; set; }
 
         /// <summary>
-        /// The department that reviews this stage. Still required under
-        /// <c>ByRequesterPartner</c>, where it becomes the fallback used when the requester has no
-        /// partner or their partner has no route here.
+        /// The department that reviews this stage.
+        ///
+        /// **Required** under <c>Fixed</c>. **Optional** under <c>ByRequesterPartner</c>, where it
+        /// is the fallback for a requester whose partner has no route here:
+        /// <list type="bullet">
+        /// <item>set it — a requester with no partner (or an unrouted one) is reviewed by this
+        ///       department, which is how partner routing has always worked;</item>
+        /// <item>leave it null — the stage is partner-only. A requester with no partner, or whose
+        ///       partner is not in <see cref="PartnerRoutes"/>, skips this stage entirely and goes
+        ///       straight to the next one that applies. The stage still shows in their stepper,
+        ///       marked skipped with the reason.</item>
+        /// </list>
+        ///
+        /// At least one stage of the workflow must always resolve — a workflow where every stage
+        /// could be skipped is refused, because a request would have nowhere to go.
         /// </summary>
-        public Guid DepartmentId { get; set; }
+        public Guid? DepartmentId { get; set; }
 
         /// <summary>
         /// <c>Fixed</c> (default, and what omitting it means) or <c>ByRequesterPartner</c> — see
@@ -66,7 +78,8 @@ namespace Contracting.Shared.Dtos.MasterDtos.RequestWorkflowDtos
         /// <summary>
         /// Partner → department map, read only when <see cref="RoutingMode"/> is
         /// <c>ByRequesterPartner</c> and ignored otherwise. One entry per partner at most; a
-        /// partner left out simply falls back to <see cref="DepartmentId"/>.
+        /// partner left out falls back to <see cref="DepartmentId"/>, or skips the stage when that
+        /// is null too.
         /// </summary>
         public List<RequestWorkflowStagePartnerRouteInputDto> PartnerRoutes { get; set; } = new();
 
@@ -164,7 +177,12 @@ namespace Contracting.Shared.Dtos.MasterDtos.RequestWorkflowDtos
     {
         public Guid Id { get; set; }
         public int Sequence { get; set; }
-        public Guid DepartmentId { get; set; }
+
+        /// <summary>
+        /// The stage's own department. Null on a partner-only stage — one that reviews nobody but
+        /// the partners listed in <see cref="PartnerRoutes"/>, and is skipped for everyone else.
+        /// </summary>
+        public Guid? DepartmentId { get; set; }
         public GetDepartmentDto? Department { get; set; }
         public Guid StatusId { get; set; }
         public GetDropDownStatusDto? Status { get; set; }
@@ -188,8 +206,15 @@ namespace Contracting.Shared.Dtos.MasterDtos.RequestWorkflowDtos
         /// <summary>
         /// True when this stage's department currently has no members at all — a request would
         /// arrive there with nobody able to act on it. Surfaced so the config screen can warn.
+        /// Always false on a partner-only stage, which has no department of its own to check.
         /// </summary>
         public bool DepartmentHasNoMembers { get; set; }
+
+        /// <summary>
+        /// This stage has no department of its own, so it only ever reviews requesters whose
+        /// partner is listed in <see cref="PartnerRoutes"/>. Everyone else skips it.
+        /// </summary>
+        public bool IsPartnerOnly { get; set; }
     }
 
     public class GetRequestWorkflowStagePartnerRouteDto

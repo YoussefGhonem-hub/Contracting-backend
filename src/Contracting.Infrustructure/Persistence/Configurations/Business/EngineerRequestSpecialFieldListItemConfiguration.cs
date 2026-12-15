@@ -12,8 +12,9 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
 
             builder.HasKey(x => x.Id);
 
+            // A list row's cell can hold a long description, so no length cap.
             builder.Property(x => x.value)
-                .HasMaxLength(1000);
+                .HasColumnType("nvarchar(max)");
 
             builder.HasOne(x => x.EngineerRequest)
                 .WithMany(r => r.SpecialFieldListItems)

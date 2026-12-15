@@ -23,8 +23,13 @@ namespace Contracting.Application.Features.Business.EngineerRequest.Command.Upda
                 .Must(id => id == null || id != Guid.Empty)
                 .WithMessage(localizer[SharedResourcesKeys.InvalidGuid]);
 
+            RuleFor(x => x.Request.RequestTitle)
+                .MaximumLength(500).WithMessage(string.Format(localizer[SharedResourcesKeys.TitleMaxLength], 500));
+
+            // 10,000 to match the create validator. It used to be 1,000 here, so a description
+            // that was accepted on create could not be saved again on edit.
             RuleFor(x => x.Request.Descreption)
-                .MaximumLength(1000).WithMessage(string.Format(localizer[SharedResourcesKeys.DescriptionMaxLength], 1000));
+                .MaximumLength(10000).WithMessage(string.Format(localizer[SharedResourcesKeys.DescriptionMaxLength], 10000));
         }
     }
 }

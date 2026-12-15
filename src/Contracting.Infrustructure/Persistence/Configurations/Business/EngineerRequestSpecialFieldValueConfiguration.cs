@@ -12,8 +12,9 @@ namespace Contracting.Infrustructure.Persistence.Configurations.Business
 
             builder.HasKey(x => x.Id);
 
+            // A special field can be a long-text field, so this must not be length-capped.
             builder.Property(x => x.value)
-                .HasMaxLength(1000);
+                .HasColumnType("nvarchar(max)");
 
             builder.HasOne(x => x.EngineerRequest)
                 .WithMany(r => r.SpecialFieldValues)

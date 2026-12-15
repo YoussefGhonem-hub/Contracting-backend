@@ -498,11 +498,30 @@ namespace Contracting.Infrustructure.Features.business
             if (request is null)
                 return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
 
-            var stage = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
-            if (stage.IsError) return stage.Errors;
+            var permitResult = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
+            if (permitResult.IsError) return permitResult.Errors;
+            var permit = permitResult.Value;
 
             if (dto.Items is null || dto.Items.Count == 0)
                 return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
+
+            // "Whoever cut it, fixes it" — the holding department correcting a finished request may
+            // only touch rows it adjusted itself or that nobody touched. A row a review stage cut
+            // needs a reopen, not a quiet overwrite.
+            if (permit.IsDepartmentCorrection)
+            {
+                var adjusters = (request.Items ?? new List<TransferRequestItem>())
+                    .Where(i => dto.Items.Any(d => d.ItemId == i.Id) && i.AdjustedById.HasValue)
+                    .ToDictionary(i => i.Id, i => i.AdjustedById!.Value);
+
+                var blocked = await _workflow.FindAdjustmentsOutsideDepartmentAsync(
+                    adjusters, permit.DepartmentId, cancellationToken);
+
+                if (blocked.Count > 0)
+                    return Error.Validation("Review.AdjustedByAnotherDepartment",
+                        $"{blocked.Count} of the item(s) sent were adjusted by a review stage, not by this department. "
+                        + "Reopen the request to change those, or leave them out of this edit.");
+            }
 
             var engineerId = await _db.Engineers
                 .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
@@ -554,9 +573,11 @@ namespace Contracting.Infrustructure.Features.business
                 EngineerId        = engineerId,
                 FromStatusId      = request.StatusId,
                 ToStatusId        = request.StatusId ?? Guid.Empty,
-                FromStageId       = stage.Value.Id,
-                ToStageId         = stage.Value.Id,
-                ActionType        = WorkflowActivityTypes.ItemsAdjusted,
+                FromStageId       = permit.Stage?.Id,
+                ToStageId         = permit.Stage?.Id,
+                ActionType        = permit.IsDepartmentCorrection
+                    ? WorkflowActivityTypes.ItemsCorrectedByDepartment
+                    : WorkflowActivityTypes.ItemsAdjusted,
                 Comments          = string.IsNullOrWhiteSpace(dto.Comments)
                     ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
                     : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
@@ -707,7 +728,13 @@ namespace Contracting.Infrustructure.Features.business
 
             // Transfers running a configured stage workflow go through the engine instead of the
             // hard-coded ladder below: the stage decides the status and the owning department.
-            if (request.CurrentStageId.HasValue && WorkflowActions.IsWorkflowAction(actionLower))
+            //
+            // Reopen is the exception to "must be at a stage": it is how a FINISHED request is put
+            // back onto a review stage, so having no current stage is its precondition. The engine
+            // rejects it when the request is still at one.
+            if (WorkflowActions.IsWorkflowAction(actionLower)
+                && (request.CurrentStageId.HasValue
+                    || (request.WorkflowId.HasValue && WorkflowActions.Is(actionLower, WorkflowActions.Reopen))))
                 return await TakeWorkflowActionAsync(request, engineer, dto, actionLower);
 
             switch (actionLower)
@@ -1006,6 +1033,23 @@ namespace Contracting.Infrustructure.Features.business
                 ActionType   = transition.ActivityType,
                 Comments     = transition.Comments
             });
+
+            // One row per stage the request passed straight over, so the timeline accounts for
+            // the jump instead of showing an unexplained gap.
+            foreach (var skipped in transition.SkippedStages)
+            {
+                _db.TransferRequestActivities.Add(new TransferRequestActivity
+                {
+                    TransferRequestId = request.Id,
+                    EngineerId   = engineer?.Id,
+                    FromStatusId = transition.FromStatusId,
+                    ToStatusId   = transition.ToStatusId,
+                    FromStageId  = transition.FromStageId,
+                    ToStageId    = skipped.StageId,
+                    ActionType   = WorkflowActivityTypes.StageSkipped,
+                    Comments     = $"{skipped.NameEn ?? $"Stage {skipped.Sequence}"}: {skipped.Reason}"
+                });
+            }
 
             await _db.SaveChangesAsync();
 

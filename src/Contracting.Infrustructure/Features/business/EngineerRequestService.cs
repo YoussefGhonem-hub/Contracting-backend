@@ -1513,6 +1513,25 @@ public class EngineerRequestService : IEngineerRequestService
         // clears CurrentStageId, so from that point the request falls through to the ordinary
         // behaviour below and the department it was handed to can assign it, set a timeline and
         // move it through its own statuses — which is the whole point of routing it there.
+        // Reopen is the one workflow action for a request that has LEFT its stages: it is how the
+        // department holding a finished request sends it back for another review. Routed before the
+        // CurrentStageId gate below, because having no current stage is its precondition.
+        if (WorkflowActions.Is(actionDto.actionType, WorkflowActions.Reopen))
+        {
+            if (!request.WorkflowId.HasValue)
+                return GenericResponse.FailureResult("This request does not follow a workflow, so there is nothing to reopen.");
+
+            // A receipt the site engineer already confirmed closed this request's delivery. Putting
+            // it back under review would re-open quantities that have been signed for as received,
+            // so the goods-receipt dispute path has to be used instead.
+            var hasConfirmedReceipt = await _db.PurchaseRequestReceipts
+                .AnyAsync(x => x.EngineerRequestId == request.Id && x.IsConfirmed);
+            if (hasConfirmedReceipt)
+                return GenericResponse.FailureResult("This request's delivery has already been confirmed received, so it cannot be reopened.");
+
+            return await TakeWorkflowActionAsync(request, currentEngineerId, actionDto);
+        }
+
         if (request.CurrentStageId.HasValue)
         {
             if (WorkflowActions.IsWorkflowAction(actionDto.actionType))
@@ -1849,10 +1868,35 @@ public class EngineerRequestService : IEngineerRequestService
             Comments          = transition.Comments
         });
 
+        // One row per stage the request passed straight over, so the timeline accounts for the
+        // jump instead of showing an unexplained gap between stage 1 and stage 3.
+        foreach (var skipped in transition.SkippedStages)
+        {
+            await _db.EngineerRequestActivites.AddAsync(new EngineerRequestActivite
+            {
+                EngineerRequestId = request.Id,
+                EngineerId        = currentEngineerId,
+                FromStatusId      = transition.FromStatusId,
+                StatusId          = transition.ToStatusId,
+                FromStageId       = transition.FromStageId,
+                ToStageId         = skipped.StageId,
+                ActionType        = WorkflowActivityTypes.StageSkipped,
+                Comments          = $"{skipped.NameEn ?? $"Stage {skipped.Sequence}"}: {skipped.Reason}"
+            });
+        }
+
         // Completion in a goods-receipt department hands over to the site engineer exactly as the
         // old "office engineer marks complete" path did.
         if (transition.TriggersGoodsReceipt && request.EngineerId.HasValue)
             request.NeedsReceiptConfirmation = true;
+
+        // Reopening undoes completion, so it has to undo the handoff completion set up. The site
+        // engineer is being asked to receive quantities that are the very thing going back under
+        // review, so leaving the flag on would keep the request on their receipt list while a
+        // reviewer changes the numbers underneath them. Earlier receipt rows stay as history —
+        // they are the evidence of what was actually delivered and why this is being reopened.
+        if (transition.IsReopen)
+            request.NeedsReceiptConfirmation = false;
 
         // The request moved department, so whoever it was assigned to in the previous stage is no
         // longer the right owner. Clearing it puts it in the new department's queue unassigned.
@@ -1890,6 +1934,7 @@ public class EngineerRequestService : IEngineerRequestService
 
         return GenericResponse.SuccessResult(
             transition.IsCompletion ? "Request completed."
+            : transition.IsReopen ? "Request reopened — it is back under review."
             : transition.IsRejection ? "Request rejected."
             : transition.IsInfoRequest ? "Sent back to the requester for the missing information."
             : transition.ActivityType == WorkflowActivityTypes.StageReturned
@@ -2211,8 +2256,9 @@ public class EngineerRequestService : IEngineerRequestService
         if (request is null)
             return Error.NotFound("Request.NotFound", _localizer[SharedResourcesKeys.RequestNotFound]);
 
-        var stage = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
-        if (stage.IsError) return stage.Errors;
+        var permitResult = await _workflow.EnsureCanAdjustItemsAsync(request, cancellationToken);
+        if (permitResult.IsError) return permitResult.Errors;
+        var permit = permitResult.Value;
 
         if (dto.Items is null || dto.Items.Count == 0)
             return Error.Validation("Review.NoItems", "No item adjustments were supplied.");
@@ -2221,6 +2267,21 @@ public class EngineerRequestService : IEngineerRequestService
             .Where(e => e.ApplicationUserId == (CurrentUser.Id ?? Guid.Empty))
             .Select(e => (Guid?)e.Id)
             .FirstOrDefaultAsync(cancellationToken);
+
+        // "Whoever cut it, fixes it." The holding department is editing a finished request, so it
+        // may only touch rows it adjusted itself or that nobody has touched. A row a review stage
+        // cut carries that stage's decision, and overwriting it here would let the department
+        // quietly undo an approval — reopening is the way to change those.
+        if (permit.IsDepartmentCorrection)
+        {
+            var blocked = await FindRowsAdjustedOutsideDepartmentAsync(
+                request, dto.Items.Select(i => i.ItemId).ToList(), permit.DepartmentId, cancellationToken);
+
+            if (blocked.Count > 0)
+                return Error.Validation("Review.AdjustedByAnotherDepartment",
+                    $"{blocked.Count} of the item(s) sent were adjusted by a review stage, not by this department. "
+                    + "Reopen the request to change those, or leave them out of this edit.");
+        }
 
         // Every catalogue item a review wants to substitute in, checked once rather than per line.
         var replacementIds = dto.Items
@@ -2420,17 +2481,82 @@ public class EngineerRequestService : IEngineerRequestService
             EngineerId        = engineerId,
             FromStatusId      = request.StatusId,
             StatusId          = request.StatusId,
-            FromStageId       = stage.Value.Id,
-            ToStageId         = stage.Value.Id,
-            ActionType        = WorkflowActivityTypes.ItemsAdjusted,
+            // Null on a department correction: the request is not at a stage.
+            FromStageId       = permit.Stage?.Id,
+            ToStageId         = permit.Stage?.Id,
+            ActionType        = permit.IsDepartmentCorrection
+                ? WorkflowActivityTypes.ItemsCorrectedByDepartment
+                : WorkflowActivityTypes.ItemsAdjusted,
             Comments          = string.IsNullOrWhiteSpace(dto.Comments)
                 ? tally
                 : $"{dto.Comments} ({tally})"
         }, cancellationToken);
 
+        // The department just changed what the site is owed, so the site has to be asked to receive
+        // against the new figures. Only for a department that works on goods receipt, and only
+        // while the delivery is still open — a receipt the site already confirmed closed this
+        // request and is not reopened by an edit.
+        if (permit.IsDepartmentCorrection && request.EngineerId.HasValue)
+        {
+            var requiresReceipt = await _db.Departmentes.AsNoTracking()
+                .AnyAsync(d => d.Id == permit.DepartmentId && d.RequiresGoodsReceipt, cancellationToken);
+
+            var closedByReceipt = await _db.PurchaseRequestReceipts.AsNoTracking()
+                .AnyAsync(r => r.EngineerRequestId == request.Id && r.IsConfirmed, cancellationToken);
+
+            if (requiresReceipt && !closedByReceipt)
+                request.NeedsReceiptConfirmation = true;
+        }
+
         await _db.SaveChangesAsync(cancellationToken);
 
         return await GetItemReviewContextAsync(requestId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Of the rows a department correction is trying to change, which were adjusted by somebody
+    /// outside that department — i.e. by a review stage, whose decision is not the department's to
+    /// overwrite.
+    ///
+    /// A row nobody has adjusted (<c>AdjustedById</c> null) is fair game: the department is making
+    /// the first cut on it, which is the ordinary case this whole path exists for.
+    ///
+    /// A cell id is tolerated as well as a row id, matching what the review endpoint accepts; the
+    /// membership question itself is answered by the engine, which owns that rule.
+    /// </summary>
+    private async Task<List<Guid>> FindRowsAdjustedOutsideDepartmentAsync(
+        EngineerRequest request,
+        List<Guid> targetedIds,
+        Guid departmentId,
+        CancellationToken cancellationToken)
+    {
+        var adjusters = new Dictionary<Guid, Guid>();   // targeted id -> engineer who adjusted it
+
+        foreach (var id in targetedIds.Distinct())
+        {
+            var item = request.SpecialFieldItems?.FirstOrDefault(i => i.Id == id);
+            if (item is not null)
+            {
+                if (item.AdjustedById.HasValue) adjusters[id] = item.AdjustedById.Value;
+                continue;
+            }
+
+            var cell = request.SpecialFieldListItems?.FirstOrDefault(i => i.Id == id);
+            if (cell is null) continue;
+
+            // The decision applies to the whole row, so any cell of it carrying an adjuster counts.
+            var rowGroupKey = cell.DepartmentSpecialField?.ListGroupKey;
+            var adjuster = (request.SpecialFieldListItems ?? new List<EngineerRequestSpecialFieldListItem>())
+                .Where(c => c.RowIndex == cell.RowIndex
+                         && c.DepartmentSpecialField?.ListGroupKey == rowGroupKey)
+                .Select(c => c.AdjustedById)
+                .FirstOrDefault(a => a.HasValue);
+
+            if (adjuster.HasValue) adjusters[id] = adjuster.Value;
+        }
+
+        return await _workflow.FindAdjustmentsOutsideDepartmentAsync(
+            adjusters, departmentId, cancellationToken);
     }
 
     /// <summary>
@@ -3773,6 +3899,7 @@ public class EngineerRequestService : IEngineerRequestService
             {
                 Id = rec.Id,
                 Name = rec.Name,
+                ItemCode = rec.ItemCode,
                 JobTitle = rec.JobTitle,
                 AttendanceStatus = rec.AttendanceStatus.ToString(),
                 DailyRate = rec.DailyRate,

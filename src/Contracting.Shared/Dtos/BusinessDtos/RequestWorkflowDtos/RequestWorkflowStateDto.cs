@@ -17,7 +17,23 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
 
         public Guid? CurrentStageId { get; set; }
         public int CurrentSequence { get; set; }
+
+        /// <summary>Every stage the workflow is configured with, skipped ones included.</summary>
         public int TotalStages { get; set; }
+
+        /// <summary>
+        /// How many stages this particular request actually passes through — <see cref="TotalStages"/>
+        /// minus the partner-only stages that do not cover its requester. Equal to
+        /// <see cref="TotalStages"/> on every ordinary request.
+        /// </summary>
+        public int ApplicableStages { get; set; }
+
+        /// <summary>
+        /// The stages this request skips, in order. Each one is still present in
+        /// <see cref="Stages"/> with <c>isSkipped</c> true and a reason to show, so the stepper can
+        /// render it greyed out and explain the jump rather than silently omit a step.
+        /// </summary>
+        public List<Guid> SkippedStageIds { get; set; } = new();
 
         /// <summary>
         /// The department the request will land in once it completes — the one it was originally
@@ -58,8 +74,42 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         /// reviewer asked for. Nothing can be asked again until they respond.
         /// </summary>
         public bool IsAwaitingInfo { get; set; }
-        /// <summary>The current stage allows line-item adjustment and the caller is authorized for it.</summary>
+        /// <summary>
+        /// The caller may change line items right now. True in two different situations, told
+        /// apart by <see cref="IsDepartmentCorrection"/>:
+        /// <list type="bullet">
+        /// <item>the request is at a stage that allows adjustment and the caller is authorized for
+        ///       that stage — a review;</item>
+        /// <item>the workflow has finished and the caller is authorized for the department holding
+        ///       the request — a correction of that department's own adjustments.</item>
+        /// </list>
+        /// </summary>
         public bool CanAdjustItems { get; set; }
+
+        /// <summary>
+        /// Qualifies <see cref="CanAdjustItems"/>: true means the caller is editing a <b>finished</b>
+        /// request as the department holding it, not reviewing a stage. In that mode only rows this
+        /// department itself adjusted (or that nobody adjusted) may be changed — a row a review
+        /// stage cut is refused and needs <c>reopen</c> instead. The client can keep its edit screen
+        /// as it is and surface the refusal, or grey out rows whose
+        /// <c>adjustedBy</c> sits outside the department.
+        /// </summary>
+        public bool IsDepartmentCorrection { get; set; }
+
+        /// <summary>
+        /// The caller may send this finished request back to a review stage. Only ever true on a
+        /// completed workflow, for the department currently holding the request — the department
+        /// that discovers downstream that the approved quantities cannot be worked with. The client
+        /// offers the stages in <see cref="ReopenableStageIds"/> and must collect a reason.
+        /// </summary>
+        public bool CanReopen { get; set; }
+
+        /// <summary>
+        /// The stages a reopen may target, in order. These are the stages that can adjust line
+        /// items, since changing them is the reason to reopen; the last one is the default. Empty
+        /// when <see cref="CanReopen"/> is false.
+        /// </summary>
+        public List<Guid> ReopenableStageIds { get; set; } = new();
         /// <summary>Why the caller cannot act, when they cannot. Null when they can.</summary>
         public string? BlockedReason { get; set; }
 
@@ -72,14 +122,38 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public int Sequence { get; set; }
         public string? NameEn { get; set; }
         public string? NameAr { get; set; }
-        public Guid DepartmentId { get; set; }
+
+        /// <summary>
+        /// The department reviewing this stage for this request. **Null when the stage is skipped**
+        /// — see <see cref="IsSkipped"/>; there is no department precisely because none was found.
+        /// </summary>
+        public Guid? DepartmentId { get; set; }
         public string? DepartmentNameEn { get; set; }
         public string? DepartmentNameAr { get; set; }
         public Guid StatusId { get; set; }
         public bool CanAdjustItems { get; set; }
         public bool IsFinal { get; set; }
 
-        /// <summary>Approved | Current | Pending | Returned | Rejected.</summary>
+        /// <summary>
+        /// This request does not pass through this stage. It happens on a partner-only stage —
+        /// one routed by the requester's partner with no default department — when the requester
+        /// has no partner, or their partner has no department configured here. The request goes
+        /// straight to the next stage that does apply.
+        ///
+        /// The stage is still listed, in its real position, so the stepper shows the whole
+        /// workflow and marks this step as not applicable instead of appearing to lose a step.
+        /// <see cref="State"/> is <c>Skipped</c> whenever this is true.
+        /// </summary>
+        public bool IsSkipped { get; set; }
+
+        /// <summary>
+        /// Why the stage was skipped, ready to show — it names the requester's partner when there
+        /// is one. Null unless <see cref="IsSkipped"/> is true.
+        /// </summary>
+        public string? SkipReasonEn { get; set; }
+        public string? SkipReasonAr { get; set; }
+
+        /// <summary>Approved | Current | Pending | Returned | Rejected | Skipped.</summary>
         public string State { get; set; } = RequestWorkflowStageStates.Pending;
 
         // Filled from the activity log for stages that have been acted on.
@@ -101,5 +175,10 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public const string Returned = "Returned";
         /// <summary>The request was rejected at this stage.</summary>
         public const string Rejected = "Rejected";
+        /// <summary>
+        /// Not part of this request's route at all — a partner-only stage whose requester is not
+        /// one of its partners. Shown greyed out with its reason, never acted on.
+        /// </summary>
+        public const string Skipped = "Skipped";
     }
 }

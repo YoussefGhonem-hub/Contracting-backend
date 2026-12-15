@@ -313,6 +313,9 @@
   <data name="DescriptionMaxLength" xml:space="preserve">
     <value>الوصف لا يمكن أن يتجاوز {0} حرف</value>
   </data>
+  <data name="TitleMaxLength" xml:space="preserve">
+    <value>عنوان الطلب لا يمكن أن يتجاوز {0} حرف</value>
+  </data>
   <data name="PageIndexMustBeGreaterThanZero" xml:space="preserve">
     <value>رقم الصفحة يجب أن يكون أكبر من 0</value>
   </data>

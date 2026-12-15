@@ -5,16 +5,23 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
     public class TakeActionRequestDto
     {
         /// <summary>
-        /// For a workflow-driven request: <c>approve</c>, <c>return</c> or <c>reject</c> (see
-        /// <c>WorkflowActions</c>). The stage decides the resulting status, so
-        /// <see cref="statusId"/> is rejected on those requests. Leave null for a request with no
-        /// workflow and keep using <see cref="statusId"/> as before.
+        /// For a workflow-driven request: <c>approve</c>, <c>return</c>, <c>reject</c>,
+        /// <c>missing_info</c> or <c>reopen</c> (see <c>WorkflowActions</c>). The stage decides the
+        /// resulting status, so <see cref="statusId"/> is rejected on those requests. Leave null for
+        /// a request with no workflow and keep using <see cref="statusId"/> as before.
+        ///
+        /// <c>reopen</c> is the only one that applies after the workflow has finished — it is how
+        /// the department holding a completed request sends it back for another review.
         /// </summary>
         public string? actionType { get; set; }
 
         /// <summary>
         /// With <c>actionType=return</c>: which earlier stage to send the request back to.
         /// Omit to go back exactly one stage.
+        ///
+        /// With <c>actionType=reopen</c>: which stage to reopen the finished request at. Omit to
+        /// use the last stage that can adjust line items — see
+        /// <c>RequestWorkflowStateDto.ReopenableStageIds</c>.
         /// </summary>
         public Guid? toStageId { get; set; }
 
