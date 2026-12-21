@@ -589,6 +589,11 @@ namespace Contracting.Infrustructure.Features.business
         /// Applies a reviewer's decisions: cut a claimed amount, or strike a worker row off with a
         /// reason. The claimed amount is never overwritten and no row is ever deleted, so the
         /// original sheet stays auditable and the supervisor can see what was cut and why.
+        ///
+        /// The item code a row is charged to can be corrected here too, by the reviewing stage and
+        /// by the department holding the finished sheet. The submitted code is kept beside the new
+        /// one, as with the amount. It is a classification, not a cut, so it neither locks the row
+        /// to whoever changed it nor is blocked by somebody else having cut the amount.
         /// </summary>
         public async Task<ErrorOr<LineItemReviewSummaryDto>> ReviewLineItemsAsync(
             Guid id, ReviewLineItemsDto dto, CancellationToken cancellationToken = default)
@@ -609,11 +614,13 @@ namespace Contracting.Infrustructure.Features.business
 
             // "Whoever cut it, fixes it" — the holding department correcting a finished sheet may
             // only touch records it adjusted itself or that nobody touched. A record a review stage
-            // cut needs a reopen, not a quiet overwrite.
+            // cut needs a reopen, not a quiet overwrite. Correcting only the item code overwrites
+            // no decision, so those rows are not held to it.
             if (permit.IsDepartmentCorrection)
             {
                 var adjusters = (request.Records ?? new List<LaborAttendanceRecord>())
-                    .Where(i => dto.Items.Any(d => d.ItemId == i.Id) && i.AdjustedById.HasValue)
+                    .Where(i => i.AdjustedById.HasValue
+                             && dto.Items.Any(d => d.ItemId == i.Id && !IsItemCodeEditOnly(i, d, permit)))
                     .ToDictionary(i => i.Id, i => i.AdjustedById!.Value);
 
                 var blocked = await _workflow.FindAdjustmentsOutsideDepartmentAsync(
@@ -633,6 +640,8 @@ namespace Contracting.Infrustructure.Features.business
             var now = DateTimeHelper.Now;
             var unresolved = new List<Guid>();
             var adjusted = 0;
+            var excludedCount = 0;
+            var codeChanges = new List<string>();
 
             foreach (var decision in dto.Items)
             {
@@ -642,6 +651,28 @@ namespace Contracting.Infrustructure.Features.business
 
                 var record = request.Records?.FirstOrDefault(i => i.Id == decision.ItemId);
                 if (record is null) { unresolved.Add(decision.ItemId); continue; }
+
+                // Decided before the code is written below, because it compares against it.
+                var itemCodeEditOnly = IsItemCodeEditOnly(record, decision, permit);
+
+                if (ChangesItemCode(record, decision))
+                {
+                    var newCode = NormalizeItemCode(decision.ItemCode);
+                    if (newCode is { Length: > 100 })
+                        return Error.Validation("LaborAttendance.ItemCodeTooLong",
+                            $"Item code for worker '{record.Name}' cannot exceed 100 characters.");
+
+                    codeChanges.Add($"{record.Name}: {record.EffectiveItemCode ?? "—"} → {newCode ?? "—"}");
+
+                    // Back to what was submitted means there is no correction left to record.
+                    record.ApprovedItemCode = newCode == NormalizeItemCode(record.ItemCode)
+                        ? null
+                        : newCode ?? string.Empty;
+                }
+
+                // AdjustedBy says who decided the amount, and locks the row to them. Leaving it
+                // alone is what keeps the row editable by both the stage and the department.
+                if (itemCodeEditOnly) continue;
 
                 if (decision.ApprovedAmount.HasValue)
                 {
@@ -662,13 +693,23 @@ namespace Contracting.Infrustructure.Features.business
                 record.AdjustedById = engineerId;
                 record.AdjustedAt = now;
                 adjusted++;
+                if (decision.IsExcluded) excludedCount++;
             }
 
             if (unresolved.Count > 0)
                 return Error.NotFound("Review.ItemNotFound",
                     $"Item(s) {string.Join(", ", unresolved)} are not on this sheet.");
 
-            var excludedCount = dto.Items.Count(i => i.IsExcluded);
+            // Every row came back exactly as it was: nothing to save, nothing worth a timeline entry.
+            if (adjusted == 0 && codeChanges.Count == 0)
+                return await GetLineItemReviewContextAsync(id, cancellationToken);
+
+            var tally = $"{adjusted} item(s) reviewed, {excludedCount} excluded"
+                      + (codeChanges.Count > 0
+                            ? $", {codeChanges.Count} item code(s) changed: {string.Join("; ", codeChanges)}"
+                            : string.Empty)
+                      + ".";
+
             _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
             {
                 LaborAttendanceRequestId = request.Id,
@@ -681,13 +722,42 @@ namespace Contracting.Infrustructure.Features.business
                     ? WorkflowActivityTypes.ItemsCorrectedByDepartment
                     : WorkflowActivityTypes.ItemsAdjusted,
                 Comments                 = string.IsNullOrWhiteSpace(dto.Comments)
-                    ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
-                    : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+                    ? tally
+                    : $"{dto.Comments} ({tally})"
             });
 
             await _db.SaveChangesAsync(cancellationToken);
 
             return await GetLineItemReviewContextAsync(id, cancellationToken);
+        }
+
+        private static string? NormalizeItemCode(string? code)
+            => string.IsNullOrWhiteSpace(code) ? null : code.Trim();
+
+        /// <summary>A null code means "not sent", so it never counts as a change; blank clears.</summary>
+        private static bool ChangesItemCode(LaborAttendanceRecord record, ReviewLineItemDto decision)
+            => decision.ItemCode is not null
+            && NormalizeItemCode(decision.ItemCode) != NormalizeItemCode(record.EffectiveItemCode);
+
+        /// <summary>
+        /// Does this line leave the amount decision exactly as it stands and only concern the item
+        /// code? For a stage the code must really change: a row sent back untouched is the reviewer
+        /// confirming the amount, which is still recorded against them. For a department correction
+        /// an unchanged code counts too, so a client that posts every row of the sheet is not
+        /// refused over — and does not take ownership of — rows it did not edit.
+        /// </summary>
+        private static bool IsItemCodeEditOnly(
+            LaborAttendanceRecord record, ReviewLineItemDto decision, ItemAdjustmentPermit permit)
+        {
+            if (decision.ItemCode is null) return false;
+
+            var leavesAmountAlone =
+                (decision.ApprovedAmount is null || decision.ApprovedAmount == record.ApprovedAmount)
+                && decision.IsExcluded == record.IsExcluded
+                && (!decision.IsExcluded || decision.ExclusionReason == record.ExclusionReason);
+
+            return leavesAmountAlone
+                && (permit.IsDepartmentCorrection || ChangesItemCode(record, decision));
         }
 
         private static LineItemReviewSummaryDto BuildLineReviewSummary(
@@ -698,7 +768,8 @@ namespace Contracting.Infrustructure.Features.business
                 {
                     ItemId          = i.Id,
                     AmountKind      = "Amount",
-                    Code            = i.ItemCode,
+                    Code            = i.EffectiveItemCode,
+                    SubmittedCode   = i.ItemCode,
                     Name            = i.Name,
                     Unit            = i.JobTitle,
                     Notes           = i.Notes,
@@ -1377,17 +1448,25 @@ namespace Contracting.Infrustructure.Features.business
             StatusId = r.StatusId,
             Status = MapStatus(r.Status),
             TotalAmount = r.Records.Sum(rec => rec.TotalAmount),
+            EffectiveTotalAmount = r.Records.Sum(rec => rec.EffectiveAmount),
             CreatedDate = r.CreatedDate,
             Records = r.Records.Select(rec => new GetLaborAttendanceRecordDto
             {
                 Id = rec.Id,
                 Name = rec.Name,
-                ItemCode = rec.ItemCode,
+                ItemCode = rec.EffectiveItemCode,
+                SubmittedItemCode = rec.ItemCode,
+                IsItemCodeChanged = rec.EffectiveItemCode != rec.ItemCode,
                 JobTitle = rec.JobTitle,
                 AttendanceStatus = rec.AttendanceStatus.ToString(),
                 DailyRate = rec.DailyRate,
                 OvertimeHours = rec.OvertimeHours,
                 TotalAmount = rec.TotalAmount,
+                ApprovedAmount = rec.ApprovedAmount,
+                EffectiveAmount = rec.EffectiveAmount,
+                IsAmountChanged = rec.EffectiveAmount != rec.TotalAmount,
+                IsExcluded = rec.IsExcluded,
+                ExclusionReason = rec.ExclusionReason,
                 Notes = rec.Notes
             }).ToList(),
             Attachments = r.Attachments.Select(a => new GetAttachmentDto

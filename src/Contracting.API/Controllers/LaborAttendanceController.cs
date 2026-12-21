@@ -106,8 +106,12 @@ namespace Contracting.API.Controllers
             return result.Match(r => Ok(r), errors => Problem(errors));
         }
 
-        // Apply a review: cut approved figures and strike off lines that are not supported.
-        // Only available while the sheet sits at a stage configured with canAdjustItems.
+        // Apply a review: cut approved figures, strike off lines that are not supported, and
+        // correct the item code a row is charged to. Two ways in, both reported by the workflow
+        // state's canAdjustItems:
+        //   • the sheet sits at a stage configured with canAdjustItems — a review;
+        //   • the workflow has finished and the department holding the sheet corrects it. It may
+        //     change any row's item code, but not an amount a review stage decided.
         [HttpPost("{id:guid}/items/review")]
         public async Task<IActionResult> ReviewLineItems(Guid id, [FromBody] ReviewLineItemsDto dto)
         {

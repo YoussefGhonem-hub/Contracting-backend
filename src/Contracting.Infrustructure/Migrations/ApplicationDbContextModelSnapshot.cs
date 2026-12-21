@@ -1600,6 +1600,10 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<decimal?>("ApprovedAmount")
                         .HasColumnType("decimal(18,2)");
 
+                    b.Property<string>("ApprovedItemCode")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
                     b.Property<string>("AttendanceStatus")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");

@@ -244,6 +244,17 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
 
         /// <summary>Required when <see cref="IsExcluded"/> is true.</summary>
         public string? ExclusionReason { get; set; }
+
+        /// <summary>
+        /// Labor attendance only (ignored by the other request types): the item code — "كود البند" —
+        /// to charge this row to. Null leaves the current code standing; an empty string clears it.
+        /// At most 100 characters. The submitted code is kept, so sending it again undoes the change.
+        ///
+        /// To change only the code, leave <see cref="ApprovedAmount"/> out and send
+        /// <see cref="IsExcluded"/> / <see cref="ExclusionReason"/> back as the review context
+        /// returned them — omitting IsExcluded on an excluded row puts that row back on the sheet.
+        /// </summary>
+        public string? ItemCode { get; set; }
     }
 
     /// <summary>One line as the review screen needs it, for the non-engineer request types.</summary>
@@ -254,7 +265,15 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         /// <summary>What the figure under review means: Quantity | Value | Amount.</summary>
         public string AmountKind { get; set; } = string.Empty;
 
+        /// <summary>The line's current code — after any review correction.</summary>
         public string? Code { get; set; }
+
+        /// <summary>
+        /// Labor attendance only (null for the other request types, whose code a review cannot
+        /// change): the code as it was submitted.
+        /// </summary>
+        public string? SubmittedCode { get; set; }
+
         public string? Name { get; set; }
         public string? Unit { get; set; }
         public string? Notes { get; set; }

@@ -24,7 +24,11 @@ namespace Contracting.Shared.BusinessDtos.LaborAttendanceDto
         public string? Notes { get; set; }
         public Guid? StatusId { get; set; }
         public GetDropDownStatusDto? Status { get; set; }
+        /// <summary>Total of the sheet as submitted.</summary>
         public decimal TotalAmount { get; set; }
+
+        /// <summary>Total after the review — what is actually payable. Equals TotalAmount when nothing changed.</summary>
+        public decimal EffectiveTotalAmount { get; set; }
         public DateTimeOffset CreatedDate { get; set; }
         public List<GetLaborAttendanceRecordDto> Records { get; set; } = new();
         public List<GetAttachmentDto> Attachments { get; set; } = new();
