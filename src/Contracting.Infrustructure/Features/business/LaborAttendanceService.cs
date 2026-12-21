@@ -655,19 +655,15 @@ namespace Contracting.Infrustructure.Features.business
                 // Decided before the code is written below, because it compares against it.
                 var itemCodeEditOnly = IsItemCodeEditOnly(record, decision, permit);
 
-                if (ChangesItemCode(record, decision))
+                if (ItemCodeReview.Changes(decision, record.EffectiveItemCode))
                 {
-                    var newCode = NormalizeItemCode(decision.ItemCode);
-                    if (newCode is { Length: > 100 })
+                    var newCode = ItemCodeReview.Normalize(decision.ItemCode);
+                    if (newCode is { Length: > ItemCodeReview.MaxLength })
                         return Error.Validation("LaborAttendance.ItemCodeTooLong",
                             $"Item code for worker '{record.Name}' cannot exceed 100 characters.");
 
                     codeChanges.Add($"{record.Name}: {record.EffectiveItemCode ?? "—"} → {newCode ?? "—"}");
-
-                    // Back to what was submitted means there is no correction left to record.
-                    record.ApprovedItemCode = newCode == NormalizeItemCode(record.ItemCode)
-                        ? null
-                        : newCode ?? string.Empty;
+                    record.ApprovedItemCode = ItemCodeReview.ToStored(record.ItemCode, newCode);
                 }
 
                 // AdjustedBy says who decided the amount, and locks the row to them. Leaving it
@@ -704,11 +700,7 @@ namespace Contracting.Infrustructure.Features.business
             if (adjusted == 0 && codeChanges.Count == 0)
                 return await GetLineItemReviewContextAsync(id, cancellationToken);
 
-            var tally = $"{adjusted} item(s) reviewed, {excludedCount} excluded"
-                      + (codeChanges.Count > 0
-                            ? $", {codeChanges.Count} item code(s) changed: {string.Join("; ", codeChanges)}"
-                            : string.Empty)
-                      + ".";
+            var tally = ItemCodeReview.BuildTally(adjusted, excludedCount, codeChanges);
 
             _db.LaborAttendanceActivities.Add(new LaborAttendanceActivity
             {
@@ -731,34 +723,10 @@ namespace Contracting.Infrustructure.Features.business
             return await GetLineItemReviewContextAsync(id, cancellationToken);
         }
 
-        private static string? NormalizeItemCode(string? code)
-            => string.IsNullOrWhiteSpace(code) ? null : code.Trim();
-
-        /// <summary>A null code means "not sent", so it never counts as a change; blank clears.</summary>
-        private static bool ChangesItemCode(LaborAttendanceRecord record, ReviewLineItemDto decision)
-            => decision.ItemCode is not null
-            && NormalizeItemCode(decision.ItemCode) != NormalizeItemCode(record.EffectiveItemCode);
-
-        /// <summary>
-        /// Does this line leave the amount decision exactly as it stands and only concern the item
-        /// code? For a stage the code must really change: a row sent back untouched is the reviewer
-        /// confirming the amount, which is still recorded against them. For a department correction
-        /// an unchanged code counts too, so a client that posts every row of the sheet is not
-        /// refused over — and does not take ownership of — rows it did not edit.
-        /// </summary>
         private static bool IsItemCodeEditOnly(
             LaborAttendanceRecord record, ReviewLineItemDto decision, ItemAdjustmentPermit permit)
-        {
-            if (decision.ItemCode is null) return false;
-
-            var leavesAmountAlone =
-                (decision.ApprovedAmount is null || decision.ApprovedAmount == record.ApprovedAmount)
-                && decision.IsExcluded == record.IsExcluded
-                && (!decision.IsExcluded || decision.ExclusionReason == record.ExclusionReason);
-
-            return leavesAmountAlone
-                && (permit.IsDepartmentCorrection || ChangesItemCode(record, decision));
-        }
+            => ItemCodeReview.IsCodeEditOnly(decision, permit, record.EffectiveItemCode,
+                record.ApprovedAmount, record.IsExcluded, record.ExclusionReason);
 
         private static LineItemReviewSummaryDto BuildLineReviewSummary(
             ICollection<LaborAttendanceRecord>? records)

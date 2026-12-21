@@ -107,8 +107,12 @@ namespace Contracting.API.Controllers
             return result.Match(r => Ok(r), errors => Problem(errors));
         }
 
-        // Apply a review: cut approved figures and strike off lines that are not supported.
-        // Only available while the clearance sits at a stage configured with canAdjustItems.
+        // Apply a review: cut approved figures, strike off lines that are not supported, and
+        // correct the item code a line is charged to. Two ways in, both reported by the workflow
+        // state's canAdjustItems:
+        //   • the clearance sits at a stage configured with canAdjustItems — a review;
+        //   • the workflow has finished and the department holding the clearance corrects it. It
+        //     may change any line's item code, but not a value a review stage decided.
         [HttpPost("{id:guid}/items/review")]
         public async Task<IActionResult> ReviewLineItems(Guid id, [FromBody] ReviewLineItemsDto dto)
         {

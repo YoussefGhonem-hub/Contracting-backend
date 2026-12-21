@@ -20,8 +20,15 @@ namespace Contracting.Shared.BusinessDtos.FinancialClearanceDto
         public DateTime? FromDate { get; set; }
         public DateTime? ToDate { get; set; }
         public decimal AdvanceAmount { get; set; }
+        /// <summary>Total spent, as submitted.</summary>
         public decimal Total { get; set; }
+        /// <summary>Advance minus <see cref="Total"/>.</summary>
         public decimal RemainingAmount { get; set; }
+
+        /// <summary>Total spent after the review. Equals Total when nothing changed.</summary>
+        public decimal EffectiveTotal { get; set; }
+        /// <summary>Advance minus <see cref="EffectiveTotal"/>.</summary>
+        public decimal EffectiveRemainingAmount { get; set; }
         public string? Notes { get; set; }
         public List<GetFinancialClearanceItemDto> Items { get; set; } = new();
         public Guid? StatusId { get; set; }

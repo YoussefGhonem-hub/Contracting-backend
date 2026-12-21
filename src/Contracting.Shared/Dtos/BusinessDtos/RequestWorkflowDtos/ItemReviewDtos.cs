@@ -246,8 +246,8 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public string? ExclusionReason { get; set; }
 
         /// <summary>
-        /// Labor attendance only (ignored by the other request types): the item code — "كود البند" —
-        /// to charge this row to. Null leaves the current code standing; an empty string clears it.
+        /// Labor attendance and financial clearance only (ignored by transfer requests): the item
+        /// code — "كود البند" — to charge this row to. Null leaves the current code standing; an empty string clears it.
         /// At most 100 characters. The submitted code is kept, so sending it again undoes the change.
         ///
         /// To change only the code, leave <see cref="ApprovedAmount"/> out and send
@@ -269,8 +269,8 @@ namespace Contracting.Shared.BusinessDtos.RequestWorkflowDtos
         public string? Code { get; set; }
 
         /// <summary>
-        /// Labor attendance only (null for the other request types, whose code a review cannot
-        /// change): the code as it was submitted.
+        /// Labor attendance and financial clearance only (null for transfer requests, whose code a
+        /// review cannot change): the code as it was submitted.
         /// </summary>
         public string? SubmittedCode { get; set; }
 

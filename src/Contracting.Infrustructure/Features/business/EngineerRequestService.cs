@@ -4100,7 +4100,7 @@ public class EngineerRequestService : IEngineerRequestService
             AdvanceAmount = r.AdvanceAmount,
             SpentAmount = r.SpentAmount,
             RemainingAmount = r.RemainingAmount,
-            FinancialClearanceItems = r.Items == null ? new() : r.Items.Select(i => new GetFinancialClearanceItemDto { Id = i.Id, Code = i.Code, ItemName = i.ItemName, Description = i.Description, Value = i.Value }).ToList(),
+            FinancialClearanceItems = r.Items == null ? new() : r.Items.Select(i => new GetFinancialClearanceItemDto { Id = i.Id, Code = i.EffectiveCode, SubmittedCode = i.Code, IsCodeChanged = i.ApprovedCode != null, ItemName = i.ItemName, Description = i.Description, Value = i.Value, ApprovedValue = i.ApprovedValue, EffectiveValue = i.EffectiveValue, IsValueChanged = i.EffectiveValue != i.Value, IsExcluded = i.IsExcluded, ExclusionReason = i.ExclusionReason }).ToList(),
             EngineerRequestAttachments = r.Attachments == null ? new() : r.Attachments.Select(a => new GetAttachmentDto { Id = a.Id, Key = a.Key, FileName = a.FileName, Extension = a.Extension, FileSize = a.FileSize, Url = _storageService.GetPreSignedUrl(a.Key) ?? a.Url }).ToList(),
             EngineerRequestActivites = r.Activities == null ? new() : r.Activities.Select(a => new GetEngineerRequestActiviteDto
             {

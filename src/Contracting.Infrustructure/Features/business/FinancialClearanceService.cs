@@ -527,6 +527,9 @@ namespace Contracting.Infrustructure.Features.business
         /// Applies a reviewer's decisions: cut a claimed value, or strike a line off with a reason.
         /// The claimed value is never overwritten and no row is ever deleted, so the original claim
         /// stays auditable and the requester can see exactly what was cut and why.
+        ///
+        /// The item code a line is charged to can be corrected here too, by the reviewing stage
+        /// and by the department holding the finished clearance — see <see cref="ItemCodeReview"/>.
         /// </summary>
         public async Task<ErrorOr<LineItemReviewSummaryDto>> ReviewLineItemsAsync(
             Guid id, ReviewLineItemsDto dto, CancellationToken cancellationToken = default)
@@ -547,11 +550,13 @@ namespace Contracting.Infrustructure.Features.business
 
             // "Whoever cut it, fixes it" — the holding department correcting a finished clearance
             // may only touch rows it adjusted itself or that nobody touched. A row a review stage
-            // cut needs a reopen, not a quiet overwrite.
+            // cut needs a reopen, not a quiet overwrite. Correcting only the item code overwrites
+            // no decision, so those rows are not held to it.
             if (permit.IsDepartmentCorrection)
             {
                 var adjusters = (clearance.Items ?? new List<FinancialClearanceItem>())
-                    .Where(i => dto.Items.Any(d => d.ItemId == i.Id) && i.AdjustedById.HasValue)
+                    .Where(i => i.AdjustedById.HasValue
+                             && dto.Items.Any(d => d.ItemId == i.Id && !IsItemCodeEditOnly(i, d, permit)))
                     .ToDictionary(i => i.Id, i => i.AdjustedById!.Value);
 
                 var blocked = await _workflow.FindAdjustmentsOutsideDepartmentAsync(
@@ -571,6 +576,8 @@ namespace Contracting.Infrustructure.Features.business
             var now = DateTimeHelper.Now;
             var unresolved = new List<Guid>();
             var adjusted = 0;
+            var excludedCount = 0;
+            var codeChanges = new List<string>();
 
             foreach (var decision in dto.Items)
             {
@@ -580,6 +587,24 @@ namespace Contracting.Infrustructure.Features.business
 
                 var item = clearance.Items?.FirstOrDefault(i => i.Id == decision.ItemId);
                 if (item is null) { unresolved.Add(decision.ItemId); continue; }
+
+                // Decided before the code is written below, because it compares against it.
+                var itemCodeEditOnly = IsItemCodeEditOnly(item, decision, permit);
+
+                if (ItemCodeReview.Changes(decision, item.EffectiveCode))
+                {
+                    var newCode = ItemCodeReview.Normalize(decision.ItemCode);
+                    if (newCode is { Length: > ItemCodeReview.MaxLength })
+                        return Error.Validation("FinancialClearance.ItemCodeTooLong",
+                            $"Item code for '{item.ItemName}' cannot exceed 100 characters.");
+
+                    codeChanges.Add($"{item.ItemName}: {item.EffectiveCode ?? "—"} → {newCode ?? "—"}");
+                    item.ApprovedCode = ItemCodeReview.ToStored(item.Code, newCode);
+                }
+
+                // AdjustedBy says who decided the value, and locks the row to them. Leaving it
+                // alone is what keeps the row editable by both the stage and the department.
+                if (itemCodeEditOnly) continue;
 
                 if (decision.ApprovedAmount.HasValue)
                 {
@@ -600,13 +625,19 @@ namespace Contracting.Infrustructure.Features.business
                 item.AdjustedById = engineerId;
                 item.AdjustedAt = now;
                 adjusted++;
+                if (decision.IsExcluded) excludedCount++;
             }
 
             if (unresolved.Count > 0)
                 return Error.NotFound("Review.ItemNotFound",
                     $"Item(s) {string.Join(", ", unresolved)} are not on this clearance.");
 
-            var excludedCount = dto.Items.Count(i => i.IsExcluded);
+            // Every row came back exactly as it was: nothing to save, nothing worth a timeline entry.
+            if (adjusted == 0 && codeChanges.Count == 0)
+                return await GetLineItemReviewContextAsync(id, cancellationToken);
+
+            var tally = ItemCodeReview.BuildTally(adjusted, excludedCount, codeChanges);
+
             await _db.FinancialClearanceActivities.AddAsync(new FinancialClearanceActivity
             {
                 FinancialClearanceId = clearance.Id,
@@ -619,14 +650,19 @@ namespace Contracting.Infrustructure.Features.business
                     ? WorkflowActivityTypes.ItemsCorrectedByDepartment
                     : WorkflowActivityTypes.ItemsAdjusted,
                 Comments             = string.IsNullOrWhiteSpace(dto.Comments)
-                    ? $"{adjusted} item(s) reviewed, {excludedCount} excluded."
-                    : $"{dto.Comments} ({adjusted} item(s) reviewed, {excludedCount} excluded.)"
+                    ? tally
+                    : $"{dto.Comments} ({tally})"
             }, cancellationToken);
 
             await _db.SaveChangesAsync(cancellationToken);
 
             return await GetLineItemReviewContextAsync(id, cancellationToken);
         }
+
+        private static bool IsItemCodeEditOnly(
+            FinancialClearanceItem item, ReviewLineItemDto decision, ItemAdjustmentPermit permit)
+            => ItemCodeReview.IsCodeEditOnly(decision, permit, item.EffectiveCode,
+                item.ApprovedValue, item.IsExcluded, item.ExclusionReason);
 
         private static LineItemReviewSummaryDto BuildLineReviewSummary(
             ICollection<FinancialClearanceItem>? items)
@@ -636,7 +672,8 @@ namespace Contracting.Infrustructure.Features.business
                 {
                     ItemId          = i.Id,
                     AmountKind      = "Value",
-                    Code            = i.Code,
+                    Code            = i.EffectiveCode,
+                    SubmittedCode   = i.Code,
                     Name            = i.ItemName,
                     Notes           = i.Description,
                     RequestedAmount = i.Value,
@@ -1443,6 +1480,9 @@ namespace Contracting.Infrustructure.Features.business
             iconName = s.iconName
         };
 
+        /// <summary>How much of the submitted spend a review took off, by cutting or excluding lines.</summary>
+        private static decimal ReviewedOff(FinancialClearance c) => c.Items.Sum(i => i.Value - i.EffectiveValue);
+
         private GetFinancialClearanceDto MapToDto(FinancialClearance c) => new()
         {
             Id = c.Id,
@@ -1458,14 +1498,23 @@ namespace Contracting.Infrustructure.Features.business
             AdvanceAmount = c.AdvanceAmount,
             Total = c.SpentAmount,
             RemainingAmount = c.RemainingAmount,
+            EffectiveTotal = c.SpentAmount - ReviewedOff(c),
+            EffectiveRemainingAmount = c.RemainingAmount + ReviewedOff(c),
             Notes = c.Notes,
             Items = c.Items.Select(i => new GetFinancialClearanceItemDto
             {
                 Id = i.Id,
-                Code = i.Code,
+                Code = i.EffectiveCode,
+                SubmittedCode = i.Code,
+                IsCodeChanged = i.ApprovedCode is not null,
                 ItemName = i.ItemName,
                 Description = i.Description,
-                Value = i.Value
+                Value = i.Value,
+                ApprovedValue = i.ApprovedValue,
+                EffectiveValue = i.EffectiveValue,
+                IsValueChanged = i.EffectiveValue != i.Value,
+                IsExcluded = i.IsExcluded,
+                ExclusionReason = i.ExclusionReason
             }).ToList(),
             StatusId = c.StatusId,
             Status = MapStatus(c.Status),

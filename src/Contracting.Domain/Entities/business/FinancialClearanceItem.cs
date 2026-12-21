@@ -18,6 +18,21 @@ namespace Contracting.Domain.Entities.business
         // requested figure above is never overwritten, so the original claim stays auditable.
         // All nullable / defaulted, so rows written before the review existed stay valid.
 
+        /// <summary>
+        /// Item code a review put in place of <see cref="Code"/>, which always stays as submitted.
+        /// Null means the submitted code stands; an empty string means the review removed the
+        /// code, which null could not express.
+        /// </summary>
+        public string? ApprovedCode { get; set; }
+
+        /// <summary>
+        /// The code the line is charged to: the review's when it set one, else the submitted one.
+        /// Null when there is none. Not mapped to a column.
+        /// </summary>
+        [NotMapped]
+        public string? EffectiveCode
+            => ApprovedCode is null ? Code : ApprovedCode.Length == 0 ? null : ApprovedCode;
+
         /// <summary>Value the reviewer approved. Null means the requested value stands.</summary>
         public decimal? ApprovedValue { get; set; }
 

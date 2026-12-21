@@ -1415,6 +1415,10 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<Guid?>("AdjustedById")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<string>("ApprovedCode")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
                     b.Property<decimal?>("ApprovedValue")
                         .HasColumnType("decimal(18,2)");
 
