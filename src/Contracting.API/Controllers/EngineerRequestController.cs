@@ -1,4 +1,5 @@
 using Contracting.API.Controllers.Shared;
+using Contracting.Application.Features.Business.EngineerRequest.Command.AssignRequestToMe;
 using Contracting.Application.Features.Business.EngineerRequest.Command.ConfirmDeliveryDate;
 using Contracting.Application.Features.Business.EngineerRequest.Command.CreateEngineerRequest;
 using Contracting.Application.Features.Business.EngineerRequest.Command.CreateInternalRequest;
@@ -260,6 +261,19 @@ namespace Contracting.API.Controllers
                 success => Ok(success),
                 errors => Problem(errors)
             );
+        }
+
+        // Assign to me — the caller takes the request themselves (a Team Leader doing the work
+        // personally). Works for every request type: pass the feed row's requestType. Same rules as
+        // /reassign; see AssignRequestToMeCommand.
+        [HttpPost("{requestId:guid}/assign-to-me")]
+        public async Task<IActionResult> AssignToMe(
+            Guid requestId,
+            [FromQuery] string? requestType = null,
+            [FromQuery] string? comments = null)
+        {
+            var result = await _mediator.Send(new AssignRequestToMeCommand(requestId, requestType, comments));
+            return result.Match(r => Ok(r), errors => Problem(errors));
         }
 
         // Get Request Activities (status changes, assignments)
