@@ -61,7 +61,7 @@ namespace Contracting.Infrustructure.Features.business
                 ProjectId = dto.ProjectId == Guid.Empty ? null : dto.ProjectId,
                 DepartmentId = dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId,
                 SiteName = dto.SiteName,
-                AttendanceDate = dto.AttendanceDate,
+                AttendanceDate = DateTimeHelper.ToCalendarDate(dto.AttendanceDate),
                 SupervisorId = engineer?.Id,
                 Notes = dto.Notes,
                 StatusId = s.New  // Pending → New
@@ -252,7 +252,7 @@ namespace Contracting.Infrustructure.Features.business
                 ? request.DepartmentId
                 : dto.DepartmentId.HasValue ? (dto.DepartmentId == Guid.Empty ? null : dto.DepartmentId) : request.DepartmentId;
             var finalSiteName     = dto.SiteName     ?? request.SiteName;
-            var finalDate         = dto.AttendanceDate ?? request.AttendanceDate;
+            var finalDate         = dto.AttendanceDate.HasValue ? DateTimeHelper.ToCalendarDate(dto.AttendanceDate.Value) : request.AttendanceDate;
             var finalNotes        = dto.Notes         ?? request.Notes;
 
             bool hasScalarChanges =
@@ -902,8 +902,18 @@ namespace Contracting.Infrustructure.Features.business
 
                 if (filter.ProjectId.HasValue) query = query.Where(r => r.ProjectId == filter.ProjectId);
                 if (filter.SupervisorId.HasValue) query = query.Where(r => r.SupervisorId == filter.SupervisorId);
-                if (filter.FromDate.HasValue) query = query.Where(r => r.AttendanceDate >= filter.FromDate);
-                if (filter.ToDate.HasValue) query = query.Where(r => r.AttendanceDate <= filter.ToDate);
+                // Attendance dates are stored as calendar days (midnight); read the filter the same
+                // way and make ToDate cover its whole day.
+                if (filter.FromDate.HasValue)
+                {
+                    var from = DateTimeHelper.ToCalendarDate(filter.FromDate.Value);
+                    query = query.Where(r => r.AttendanceDate >= from);
+                }
+                if (filter.ToDate.HasValue)
+                {
+                    var toExclusive = DateTimeHelper.ToCalendarDate(filter.ToDate.Value).AddDays(1);
+                    query = query.Where(r => r.AttendanceDate < toExclusive);
+                }
                 if (!string.IsNullOrWhiteSpace(filter.Search))
                     query = query.Where(r => r.RequestNumber!.Contains(filter.Search) || r.SiteName!.Contains(filter.Search));
 
@@ -1272,11 +1282,24 @@ namespace Contracting.Infrustructure.Features.business
             });
             await _db.SaveChangesAsync();
 
-            await _notificationService.SendNotificationToUserAsync(
-                newAssignee.ApplicationUserId,
-                _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReassignedTitle),
-                _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReassignedBody, request.RequestNumber),
-                id);
+            // Not when the caller assigned it to themselves ("assign to me"). Guarded like the other
+            // request types: the reassignment is committed, so a failed push must not turn it into
+            // an error response.
+            if (newAssignee.ApplicationUserId != currentUserId)
+            {
+                try
+                {
+                    await _notificationService.SendNotificationToUserAsync(
+                        newAssignee.ApplicationUserId,
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReassignedTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationLaborAttendanceReassignedBody, request.RequestNumber),
+                        id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "LaborAttendance {RequestId} reassign: failed to send notification.", id);
+                }
+            }
 
             // Read back WITHOUT the visibility filter: the change is already committed, and it can
             // put the request out of the actor's own view (a stage advance moves it to the next

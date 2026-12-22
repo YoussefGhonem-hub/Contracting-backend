@@ -1442,11 +1442,15 @@ namespace Contracting.Infrustructure.Features.business
 
             try
             {
-                await _notificationService.SendNotificationToUserAsync(
-                    newAssignee.ApplicationUserId,
-                    _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReassignedTitle),
-                    _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReassignedBody, clearance.ClearanceNumber),
-                    id);
+                // Not when the caller assigned it to themselves ("assign to me").
+                if (newAssignee.ApplicationUserId != currentUserId)
+                {
+                    await _notificationService.SendNotificationToUserAsync(
+                        newAssignee.ApplicationUserId,
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReassignedTitle),
+                        _localizer.Bilingual(SharedResourcesKeys.NotificationFinancialClearanceReassignedBody, clearance.ClearanceNumber),
+                        id);
+                }
             }
             catch (Exception ex)
             {

@@ -72,6 +72,14 @@ namespace Contracting.Shared.BusinessDtos.UnifiedRequestDto
         /// AssignedToMe | CreatedByMe | TeamLeadOfDepartment | DepartmentMember | Administrator.
         /// </summary>
         public string? VisibilityReason { get; set; }
+
+        /// <summary>
+        /// True when the caller may take this request themselves with
+        /// <c>POST /api/EngineerRequest/{id}/assign-to-me</c>: they lead its department (or it has
+        /// no lead, the request is unassigned and they are a member), it is not already theirs, and
+        /// it is not rejected, cancelled or completed. Drives the "Assign to me" button.
+        /// </summary>
+        public bool CanAssignToMe { get; set; }
         public Guid? PriorityId { get; set; }
         public GetDropDownPriorityDto? Priority { get; set; }
         public string? RequestTitle { get; set; }

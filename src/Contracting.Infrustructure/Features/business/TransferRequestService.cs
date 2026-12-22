@@ -401,7 +401,8 @@ namespace Contracting.Infrustructure.Features.business
 
             try
             {
-                if (newAssignee.ApplicationUserId != Guid.Empty)
+                // Not when the caller assigned it to themselves ("assign to me").
+                if (newAssignee.ApplicationUserId != Guid.Empty && newAssignee.ApplicationUserId != currentUserId)
                     await _notificationService.SendNotificationToUserAsync(
                         newAssignee.ApplicationUserId,
                         _localizer.Bilingual(SharedResourcesKeys.NotificationTransferAssignedTitle),

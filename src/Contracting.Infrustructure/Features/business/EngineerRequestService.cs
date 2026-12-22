@@ -1762,8 +1762,10 @@ public class EngineerRequestService : IEngineerRequestService
                 request.Id);
         }
 
-        // Only notify when assignment actually changed (new assignment or reassignment)
-        if (assignmentChanged && request.assignToId.HasValue)
+        // Only notify when assignment actually changed (new assignment or reassignment), and not
+        // when the actor assigned it to themselves — a lead taking the work, or a member of a
+        // lead-less department picking it up by acting on it.
+        if (assignmentChanged && request.assignToId.HasValue && request.assignToId.Value != currentEngineerId)
         {
             var assignEngineer = await _db.Engineers
             .FirstOrDefaultAsync(r => r.Id == request.assignToId);
@@ -1775,8 +1777,10 @@ public class EngineerRequestService : IEngineerRequestService
                 request.Id);
         }
 
-        // If the current user is the assigned engineer and not the team lead
-        if (isAssigned && request.EngineerId.HasValue)
+        // If the current user is the assigned engineer and not the team lead. The !isManager check
+        // matters now that a lead can assign a request to themselves: without it the creator got
+        // two pushes for one action — "team lead updated" above and "assignee updated" here.
+        if (isAssigned && !isManager && request.EngineerId.HasValue)
         {
             var creator = await _db.Engineers
                 .Where(e => e.Id == request.EngineerId.Value)
@@ -2703,7 +2707,9 @@ public class EngineerRequestService : IEngineerRequestService
         var assignEngineer = await _db.Engineers
             .FirstOrDefaultAsync(r => r.Id == request.assignToId);
 
-        if (assignEngineer?.ApplicationUserId != null && assignEngineer.ApplicationUserId != Guid.Empty)
+        // Not when the caller assigned it to themselves ("assign to me") — they know already.
+        if (assignEngineer?.ApplicationUserId != null && assignEngineer.ApplicationUserId != Guid.Empty
+            && assignEngineer.ApplicationUserId != currentUserId)
         {
             await _notificationService.SendNotificationToUserAsync(
                 assignEngineer.ApplicationUserId,
@@ -2874,6 +2880,20 @@ public class EngineerRequestService : IEngineerRequestService
 
         var departments = await LoadDepartmentInfoAsync(departmentIds, cancellationToken);
 
+        // "Assign to me" in a department with no Team Leader is open to any member, so whether a
+        // member's department has a lead matters. Only resolved for departments the caller belongs
+        // to without leading them — the only ones where the answer changes anything.
+        var leaderlessDepartmentIds = new HashSet<Guid>();
+        if (context.EngineerId.HasValue)
+        {
+            foreach (var departmentId in departmentIds.Where(d =>
+                         context.DepartmentIds.Contains(d) && !context.TeamLeadDepartmentIds.Contains(d)))
+            {
+                if (!await DepartmentHasTeamLeadAsync(departmentId))
+                    leaderlessDepartmentIds.Add(departmentId);
+            }
+        }
+
         foreach (var request in requests)
         {
             if (request.DepartmentId.HasValue && departments.TryGetValue(request.DepartmentId.Value, out var info))
@@ -2930,7 +2950,42 @@ public class EngineerRequestService : IEngineerRequestService
                 : request.IsMyDepartment ? "DepartmentMember"
                 : context.IsAdmin ? "Administrator"
                 : "DepartmentMember";
+
+            request.CanAssignToMe = ComputeCanAssignToMe(request, context, leaderlessDepartmentIds);
         }
+    }
+
+    /// <summary>
+    /// Mirrors the reassign rules that <c>assign-to-me</c> runs through, so the button only shows
+    /// where the call will succeed. Uses <see cref="GetUnifiedRequestDto.AssignedToId"/> alone —
+    /// for labor attendance the supervisor is not the assignee, so a lead who supervises a sheet
+    /// can still take it.
+    /// </summary>
+    private static bool ComputeCanAssignToMe(
+        GetUnifiedRequestDto request,
+        CurrentUserDepartmentContext context,
+        HashSet<Guid> leaderlessDepartmentIds)
+    {
+        if (!context.EngineerId.HasValue || !request.DepartmentId.HasValue)
+            return false;
+
+        if (request.AssignedToId == context.EngineerId)
+            return false;
+
+        var status = request.Status;
+        if (status is not null
+            && (StatusKindResolver.Is(StatusKinds.Rejected,  status.Kind, status.Code, status.nameEn, status.nameAr)
+             || StatusKindResolver.Is(StatusKinds.Cancelled, status.Kind, status.Code, status.nameEn, status.nameAr)
+             || StatusKindResolver.Is(StatusKinds.Completed, status.Kind, status.Code, status.nameEn, status.nameAr)))
+            return false;
+
+        var departmentId = request.DepartmentId.Value;
+
+        if (context.TeamLeadDepartmentIds.Contains(departmentId))
+            return true;
+
+        var isUnassigned = !request.AssignedToId.HasValue || request.AssignedToId.Value == Guid.Empty;
+        return isUnassigned && leaderlessDepartmentIds.Contains(departmentId);
     }
 
     private async Task<Dictionary<Guid, DepartmentInfo>> LoadDepartmentInfoAsync(

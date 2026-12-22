@@ -75,6 +75,20 @@ public static class DateTimeHelper
     public static DateTime Today => Now.DateTime.Date;
 
     /// <summary>
+    /// Turns a calendar date a client sent (a day the user picked, not a moment) into that day
+    /// at midnight, read in the effective timezone. Pickers often send the local midnight as a
+    /// UTC instant ("2026-12-14T22:00:00Z" for 15 Dec in Cairo); stored as-is it comes back
+    /// without the "Z" and shows as the day before. UTC values are converted first, values with
+    /// an offset (bound as server-local) likewise, and values without a zone are taken as given.
+    /// </summary>
+    public static DateTime ToCalendarDate(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Utc   => TimeZoneInfo.ConvertTimeFromUtc(value, TimeZone).Date,
+        DateTimeKind.Local => TimeZoneInfo.ConvertTime(value, TimeZoneInfo.Local, TimeZone).Date,
+        _                  => value.Date,
+    };
+
+    /// <summary>
     /// True if <see cref="Initialize"/> resolved to a real timezone (not UTC fallback).
     /// </summary>
     public static bool IsInitialized { get; private set; }
