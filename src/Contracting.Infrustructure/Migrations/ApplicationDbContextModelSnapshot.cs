@@ -82,6 +82,11 @@ namespace Contracting.Infrustructure.Migrations
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");
 
+                    b.Property<bool>("HasAllBranches")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(false);
+
                     b.Property<bool>("IsActive")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("bit")
@@ -198,10 +203,34 @@ namespace Contracting.Infrustructure.Migrations
                     b.ToTable("RefreshTokens", "security");
                 });
 
+            modelBuilder.Entity("Contracting.Domain.Entities.UserBranchAccess", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("BranchId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("CreatedDate")
+                        .HasColumnType("datetimeoffset");
+
+                    b.HasKey("UserId", "BranchId");
+
+                    b.HasIndex("BranchId");
+
+                    b.ToTable("UserBranchAccess", "security");
+                });
+
             modelBuilder.Entity("Contracting.Domain.Entities.business.EngineerRequest", b =>
                 {
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("BranchId")
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<Guid>("CreatedBy")
@@ -279,6 +308,8 @@ namespace Contracting.Infrustructure.Migrations
                         .HasColumnType("int");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("BranchId");
 
                     b.HasIndex("CurrentStageId");
 
@@ -1179,6 +1210,9 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<Guid?>("AssignedToId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<string>("ClearanceNumber")
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
@@ -1250,6 +1284,8 @@ namespace Contracting.Infrustructure.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("AssignedToId");
+
+                    b.HasIndex("BranchId");
 
                     b.HasIndex("CurrentStageId");
 
@@ -1691,6 +1727,9 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<DateTime>("AttendanceDate")
                         .HasColumnType("datetime2");
 
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
 
@@ -1747,6 +1786,8 @@ namespace Contracting.Infrustructure.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("AssignedToId");
+
+                    b.HasIndex("BranchId");
 
                     b.HasIndex("CurrentStageId");
 
@@ -1880,6 +1921,9 @@ namespace Contracting.Infrustructure.Migrations
                     b.Property<Guid?>("AssignedToId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<Guid?>("BranchId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<Guid>("CreatedBy")
                         .HasColumnType("uniqueidentifier");
 
@@ -1951,6 +1995,8 @@ namespace Contracting.Infrustructure.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("AssignedToId");
+
+                    b.HasIndex("BranchId");
 
                     b.HasIndex("CurrentStageId");
 
@@ -4872,8 +4918,32 @@ namespace Contracting.Infrustructure.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("Contracting.Domain.Entities.UserBranchAccess", b =>
+                {
+                    b.HasOne("Contracting.Domain.Entities.master.Branch", "Branch")
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("Contracting.Domain.Entities.ApplicationUser", "User")
+                        .WithMany("BranchAccess")
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("Contracting.Domain.Entities.business.EngineerRequest", b =>
                 {
+                    b.HasOne("Contracting.Domain.Entities.master.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Contracting.Domain.Entities.master.RequestWorkflowStage", "CurrentStage")
                         .WithMany()
                         .HasForeignKey("CurrentStageId")
@@ -5192,6 +5262,11 @@ namespace Contracting.Infrustructure.Migrations
                         .HasForeignKey("AssignedToId")
                         .OnDelete(DeleteBehavior.Restrict);
 
+                    b.HasOne("Contracting.Domain.Entities.master.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Contracting.Domain.Entities.master.RequestWorkflowStage", "CurrentStage")
                         .WithMany()
                         .HasForeignKey("CurrentStageId")
@@ -5400,6 +5475,11 @@ namespace Contracting.Infrustructure.Migrations
                         .WithMany()
                         .HasForeignKey("AssignedToId");
 
+                    b.HasOne("Contracting.Domain.Entities.master.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("Contracting.Domain.Entities.master.RequestWorkflowStage", "CurrentStage")
                         .WithMany()
                         .HasForeignKey("CurrentStageId")
@@ -5493,6 +5573,11 @@ namespace Contracting.Infrustructure.Migrations
                     b.HasOne("Contracting.Domain.Entities.master.Engineer", "AssignedTo")
                         .WithMany()
                         .HasForeignKey("AssignedToId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("Contracting.Domain.Entities.master.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
                         .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("Contracting.Domain.Entities.master.RequestWorkflowStage", "CurrentStage")
@@ -6268,6 +6353,8 @@ namespace Contracting.Infrustructure.Migrations
 
             modelBuilder.Entity("Contracting.Domain.Entities.ApplicationUser", b =>
                 {
+                    b.Navigation("BranchAccess");
+
                     b.Navigation("Signature");
                 });
 

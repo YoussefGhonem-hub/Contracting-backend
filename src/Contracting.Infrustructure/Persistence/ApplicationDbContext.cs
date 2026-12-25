@@ -18,6 +18,7 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, Applicati
     public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : base(options) { }
 
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
+    public DbSet<UserBranchAccess> UserBranchAccess => Set<UserBranchAccess>();
     public DbSet<Branch> Branches => Set<Branch>();
     public DbSet<Department> Departmentes => Set<Department>();
     public DbSet<Engineer> Engineers => Set<Engineer>();
@@ -118,13 +119,93 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser, Applicati
 
         modelBuilder.ApplyConfigurationsFromAssembly(Assembly.GetExecutingAssembly());
 
+        // Every branch-scoped record (the four request types) points at its branch. Restrict, so a
+        // branch that still owns records cannot be hard-deleted; indexed, because every
+        // country-scoped list filters on it.
+        foreach (var clrType in modelBuilder.Model.GetEntityTypes()
+                     .Select(t => t.ClrType)
+                     .Where(t => typeof(IBranchScoped).IsAssignableFrom(t))
+                     .ToList())
+        {
+            modelBuilder.Entity(clrType)
+                .HasOne(typeof(Branch))
+                .WithMany()
+                .HasForeignKey(nameof(IBranchScoped.BranchId))
+                .OnDelete(DeleteBehavior.Restrict);
+            modelBuilder.Entity(clrType).HasIndex(nameof(IBranchScoped.BranchId));
+        }
+
         modelBuilder.GetOnlyNotDeletedEntities();
     }
 
     public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
     {
         ApplyAuditing();
+        await StampBranchesAsync(cancellationToken);
         return await base.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Fills <see cref="IBranchScoped.BranchId"/> so no create path has to remember it: on a new row
+    /// without one, and on a row whose department just moved (it now belongs to wherever it is
+    /// held). Source order: the department, the project, the requester's department. Rows that
+    /// match none keep a null branch — visible only to all-countries users — rather than a guess.
+    /// </summary>
+    private async Task StampBranchesAsync(CancellationToken cancellationToken)
+    {
+        var pending = ChangeTracker.Entries()
+            .Where(e => e.Entity is IBranchScoped
+                     && (e.State == EntityState.Added || e.State == EntityState.Modified))
+            .Where(e =>
+            {
+                var scoped = (IBranchScoped)e.Entity;
+                if (e.State == EntityState.Added) return scoped.BranchId is null;
+                var department = e.Property(nameof(IBranchScoped.DepartmentId));
+                return scoped.BranchId is null || (department.IsModified && scoped.DepartmentId.HasValue);
+            })
+            .Select(e => (IBranchScoped)e.Entity)
+            .ToList();
+
+        if (pending.Count == 0) return;
+
+        var departmentIds = pending.Where(p => p.DepartmentId.HasValue).Select(p => p.DepartmentId!.Value).ToHashSet();
+        var projectIds    = pending.Where(p => p.BranchSourceProjectId.HasValue).Select(p => p.BranchSourceProjectId!.Value).ToHashSet();
+        var requesterIds  = pending.Where(p => p.BranchSourceRequesterId.HasValue).Select(p => p.BranchSourceRequesterId!.Value).ToHashSet();
+
+        // IgnoreQueryFilters: a soft-deleted department or project still says which country the
+        // record came from.
+        var departmentBranch = departmentIds.Count == 0 ? new Dictionary<Guid, Guid>()
+            : await Departmentes.IgnoreQueryFilters().AsNoTracking()
+                .Where(d => departmentIds.Contains(d.Id))
+                .ToDictionaryAsync(d => d.Id, d => d.BranchId, cancellationToken);
+
+        var projectBranch = projectIds.Count == 0 ? new Dictionary<Guid, Guid?>()
+            : await Projects.IgnoreQueryFilters().AsNoTracking()
+                .Where(p => projectIds.Contains(p.Id))
+                .ToDictionaryAsync(p => p.Id, p => p.BranchId, cancellationToken);
+
+        var requesterBranch = requesterIds.Count == 0 ? new Dictionary<Guid, Guid?>()
+            : await Engineers.IgnoreQueryFilters().AsNoTracking()
+                .Where(e => requesterIds.Contains(e.Id))
+                .Select(e => new { e.Id, BranchId = e.Department != null ? (Guid?)e.Department.BranchId : null })
+                .ToDictionaryAsync(e => e.Id, e => e.BranchId, cancellationToken);
+
+        foreach (var record in pending)
+        {
+            Guid? branchId = null;
+
+            if (record.DepartmentId is { } d && departmentBranch.TryGetValue(d, out var fromDepartment))
+                branchId = fromDepartment;
+            else if (record.BranchSourceProjectId is { } p && projectBranch.TryGetValue(p, out var fromProject))
+                branchId = fromProject;
+
+            if (branchId is null && record.BranchSourceRequesterId is { } r
+                && requesterBranch.TryGetValue(r, out var fromRequester))
+                branchId = fromRequester;
+
+            if (branchId.HasValue)
+                record.BranchId = branchId;
+        }
     }
 
     private void ApplyAuditing()

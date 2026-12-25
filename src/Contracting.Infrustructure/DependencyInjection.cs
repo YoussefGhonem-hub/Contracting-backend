@@ -1,4 +1,5 @@
 using Contracting.Domain.Entities;
+using Contracting.Infrustructure.Access;
 using Contracting.Infrustructure.Features;
 using Contracting.Infrustructure.Features.business;
 using Contracting.Infrustructure.Features.client;
@@ -98,6 +99,12 @@ public static class DependencyInjection
         services.AddScoped<IClientContentService, ClientContentService>();
 
         services.AddHttpContextAccessor();
+
+        // Country scope + permissions (COUNTRY_SCOPED_SUPER_ADMIN_DESIGN.md)
+        services.AddMemoryCache();
+        services.AddScoped<IUserAccessLoader, UserAccessLoader>();
+        services.AddScoped<ICurrentAccess, CurrentAccess>();
+        services.AddScoped<IAccessManagementService, AccessManagementService>();
 
         // Firebase options
         services.Configure<FirebaseOptions>(configuration.GetSection("Firebase"));

@@ -3,8 +3,13 @@ using Contracting.Domain.Entities.master;
 
 namespace Contracting.Domain.Entities.business
 {
-    public class LaborAttendanceRequest : BaseAuditableEntity, IWorkflowDrivenRequest
+    public class LaborAttendanceRequest : BaseAuditableEntity, IWorkflowDrivenRequest, IBranchScoped
     {
+        /// <summary>The branch (country) this sheet belongs to. Stamped on save — see <see cref="IBranchScoped"/>.</summary>
+        public Guid? BranchId { get; set; }
+        Guid? IBranchScoped.BranchSourceProjectId => ProjectId;
+        Guid? IBranchScoped.BranchSourceRequesterId => SupervisorId;
+
         public string? RequestNumber { get; set; }
         public Guid? ProjectId { get; set; }
         public Project? Project { get; set; }

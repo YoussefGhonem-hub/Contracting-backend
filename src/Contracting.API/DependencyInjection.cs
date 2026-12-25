@@ -1,4 +1,6 @@
-﻿using Contracting.API.Commen.Errors;
+﻿using Contracting.API.Authorization;
+using Contracting.API.Commen.Errors;
+using Microsoft.AspNetCore.Authorization;
 using Contracting.Shared.Dtos.HelperDtos;
 using FluentValidation.AspNetCore;
 using Microsoft.AspNetCore.Localization;
@@ -48,6 +50,10 @@ namespace Contracting.API
                 );
             });
             services.Configure<FirebaseSettings>(configuration.GetSection("Firebase"));
+
+            // [HasPermission(...)] — permission checks resolved from the database (see ICurrentAccess)
+            services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
+            services.AddScoped<IAuthorizationHandler, PermissionAuthorizationHandler>();
             return services;
         }
     }

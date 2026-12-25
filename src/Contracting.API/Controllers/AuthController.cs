@@ -423,6 +423,22 @@ public class AuthController : APIBaseController
     }
 
     /// <summary>
+    /// What the signed-in user may see (countries) and do (permissions). Call after login and on
+    /// app start: the menus, buttons and the country switcher are built from it.
+    /// </summary>
+    /// <remarks>
+    /// Resolved from the database (cached about a minute), not from the token, so a country or
+    /// permission taken away takes effect promptly even though tokens live for a year.
+    /// </remarks>
+    [HttpGet("me/access")]
+    [Authorize]
+    [ProducesResponseType(typeof(Contracting.Shared.Dtos.AccessDtos.MyAccessDto), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetMyAccess(
+        [FromServices] Contracting.Infrustructure.Access.IAccessManagementService access,
+        CancellationToken cancellationToken)
+        => Ok(await access.GetMyAccessAsync(cancellationToken));
+
+    /// <summary>
     /// Change the current user's password (requires knowing the current password).
     /// Available to all authenticated users including clients.
     /// </summary>

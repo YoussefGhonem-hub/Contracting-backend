@@ -3,8 +3,13 @@ using Contracting.Domain.Entities.master;
 
 namespace Contracting.Domain.Entities.business
 {
-    public class FinancialClearance : BaseAuditableEntity, IWorkflowDrivenRequest
+    public class FinancialClearance : BaseAuditableEntity, IWorkflowDrivenRequest, IBranchScoped
     {
+        /// <summary>The branch (country) this clearance belongs to. Stamped on save — see <see cref="IBranchScoped"/>.</summary>
+        public Guid? BranchId { get; set; }
+        Guid? IBranchScoped.BranchSourceProjectId => ProjectId;
+        Guid? IBranchScoped.BranchSourceRequesterId => RequestedById;
+
         public string? ClearanceNumber { get; set; }
         public string? EmployeeName { get; set; }
 
