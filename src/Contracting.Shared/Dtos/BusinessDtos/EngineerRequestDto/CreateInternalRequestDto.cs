@@ -23,6 +23,16 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
         public string? RequestTitle { get; set; }
         public string? Descreption { get; set; }
         public string? Notes { get; set; }
+
+        // ── Schedule ─────────────────────────────────────────────────────────
+        // Optional, but the two go together. The end date is not accepted from the client: the
+        // server stores startDate + timeDuration and returns it as `endDate`.
+
+        /// <summary>The day the work should start.</summary>
+        public DateTime? startDate { get; set; }
+
+        /// <summary>Duration in calendar days, at least 1. 18 May + 5 days ends on 23 May.</summary>
+        public int? timeDuration { get; set; }
         public ICollection<IFormFile>? Attachments { get; set; }
 
         // ── Special fields ───────────────────────────────────────────────────

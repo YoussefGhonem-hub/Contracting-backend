@@ -255,6 +255,12 @@
   <data name="TimeDurationMismatch" xml:space="preserve">
     <value>عدم تطابق المدة الزمنية</value>
   </data>
+  <data name="StartDateAndDurationRequiredTogether" xml:space="preserve">
+    <value>يجب إدخال تاريخ البداية والمدة معًا.</value>
+  </data>
+  <data name="DurationOutOfRange" xml:space="preserve">
+    <value>يجب أن تكون المدة بين {0} و {1} يوم.</value>
+  </data>
   <data name="ActionTakenSuccess" xml:space="preserve">
     <value>تم اتخاذ الإجراء بنجاح</value>
   </data>  <data name="RequestRejectedCannotEdit" xml:space="preserve">

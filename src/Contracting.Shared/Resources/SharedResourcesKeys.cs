@@ -55,6 +55,8 @@
         public const string RequestNoDepartment = "RequestNoDepartment";
         public const string CannotReassign = "CannotReassign";
         public const string TimeDurationMismatch = "TimeDurationMismatch";
+        public const string StartDateAndDurationRequiredTogether = "StartDateAndDurationRequiredTogether";
+        public const string DurationOutOfRange = "DurationOutOfRange";
         public const string ActionTakenSuccess = "ActionTakenSuccess";
         public const string RequestRejectedCannotEdit = "RequestRejectedCannotEdit";
         public const string RequestRejectedCannotAction = "RequestRejectedCannotAction";

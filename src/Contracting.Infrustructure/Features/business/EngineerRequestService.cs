@@ -381,9 +381,18 @@ public class EngineerRequestService : IEngineerRequestService
             .AsNoTracking()
             .FirstOrDefaultAsync(s => s.orderNumber == 1);
 
+        // Schedule. The validator guarantees both or neither; the end date is always ours.
+        DateTime? startDate = dto.startDate.HasValue
+            ? Contracting.Shared.Common.DateTimeHelper.ToCalendarDate(dto.startDate.Value)
+            : null;
+        var durationDays = dto.timeDuration ?? 0;
+
         var request = new EngineerRequest
         {
             RequestType    = "InternalRequest",
+            startDate      = startDate,
+            timeDuration   = durationDays,
+            endDate        = startDate?.AddDays(durationDays),
             EngineerId     = engineer.Id,
             assignToId     = assignToEngineerId,
             DepartmentId   = dto.DepartmentId,
@@ -4749,6 +4758,10 @@ public class EngineerRequestService : IEngineerRequestService
 
         // Move requests to InProgress when they have planning dates.
         // This covers requests whose start date has arrived and also requests with future planned dates.
+        //
+        // Internal requests are stricter: their dates are set by the requester on create, so having
+        // dates does not mean anyone took the work. A New one moves only once it is assigned and its
+        // start day has arrived. (Dates set through take-action already move the status right there.)
         if (inProgressStatusId.HasValue && newPendingStatusIds.Count > 0)
         {
             var startCandidates = await _db.EngineerRequests
@@ -4758,6 +4771,8 @@ public class EngineerRequestService : IEngineerRequestService
                 .Where(r => newPendingStatusIds.Contains(r.StatusId))
                 .Where(r => r.startDate.HasValue
                             || r.endDate.HasValue)
+                .Where(r => r.RequestType != "InternalRequest"
+                            || (r.assignToId != null && r.startDate <= now))
                 .ToListAsync(cancellationToken);
 
             foreach (var request in startCandidates)
