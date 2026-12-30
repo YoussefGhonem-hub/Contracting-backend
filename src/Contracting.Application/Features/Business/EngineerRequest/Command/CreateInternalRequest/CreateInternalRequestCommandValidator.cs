@@ -12,9 +12,6 @@ namespace Contracting.Application.Features.Business.EngineerRequest.Command.Crea
     /// </summary>
     public class CreateInternalRequestCommandValidator : AbstractValidator<CreateInternalRequestCommand>
     {
-        /// <summary>Ten years. A sanity cap, so a mistyped duration cannot overflow the end date.</summary>
-        private const int MaxDurationDays = 3650;
-
         public CreateInternalRequestCommandValidator(IStringLocalizer<SharedResources> localizer)
         {
             RuleFor(x => x.Request.DepartmentId)
@@ -33,19 +30,6 @@ namespace Contracting.Application.Features.Business.EngineerRequest.Command.Crea
 
             RuleFor(x => x.Request.Descreption)
                 .MaximumLength(10000).WithMessage(string.Format(localizer[SharedResourcesKeys.DescriptionMaxLength], 10000));
-
-            // The end date is calculated from both, so one without the other is incomplete.
-            RuleFor(x => x.Request.startDate)
-                .NotNull().When(x => x.Request.timeDuration.HasValue)
-                .WithMessage(localizer[SharedResourcesKeys.StartDateAndDurationRequiredTogether]);
-
-            RuleFor(x => x.Request.timeDuration)
-                .NotNull().When(x => x.Request.startDate.HasValue)
-                .WithMessage(localizer[SharedResourcesKeys.StartDateAndDurationRequiredTogether]);
-
-            RuleFor(x => x.Request.timeDuration)
-                .InclusiveBetween(1, MaxDurationDays)
-                .WithMessage(string.Format(localizer[SharedResourcesKeys.DurationOutOfRange], 1, MaxDurationDays));
         }
     }
 }

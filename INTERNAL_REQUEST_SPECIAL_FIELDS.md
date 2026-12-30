@@ -157,18 +157,7 @@ All test requests were hard-deleted afterwards; UAT holds no leftover rows.
 
 ## 6. Start date, duration and end date
 
-`POST /api/EngineerRequest/internal` accepts two more optional form keys:
-
-| Key | Type | Notes |
-|---|---|---|
-| `startDate` | date | e.g. `2026-05-18` |
-| `timeDuration` | int | calendar days, 1 to 3650 |
-
-Send both or neither; anything else is a 400. **Do not send an end date**: the server calculates `endDate = startDate + timeDuration` (18 May + 5 days = 23 May) and returns `startDate`, `timeDuration` and `endDate` in the create response, the details and the internal list. To preview it on the form, use the same formula.
-
-Status: the dates alone do not start the request. It stays New until it is assigned **and** its start day has arrived, then moves to In Progress automatically. An In Progress request becomes Delayed the day after `endDate`.
-
-No migration: the columns already existed.
+The requester does not set these. The create endpoint ignores them; whoever handles the request sets them afterwards through take-action. See `INTERNAL_REQUEST_START_DATE_AND_DURATION.md`.
 
 ## 7. Checklist
 
@@ -176,7 +165,7 @@ No migration: the columns already existed.
 - [ ] Read `hasSpecialFields` on the department dropdown and load `GET /api/Department/{id}/special-fields` when true.
 - [ ] Reuse the site-engineer special-field form; submit via the indexed `FormData` keys above.
 - [ ] Clear collected rows when the user switches department (otherwise `DepartmentSpecialField.WrongDepartment`).
-- [ ] Add start date and duration inputs, with a read-only calculated end date.
+- [ ] Do not put start date, duration or end date on the create form (section 6).
 - [ ] Render the fields on the internal-request details and list screens; sort by `rowIndex` then `order`.
 
 **Mobile**

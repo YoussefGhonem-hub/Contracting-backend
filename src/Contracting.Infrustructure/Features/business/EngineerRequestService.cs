@@ -381,18 +381,10 @@ public class EngineerRequestService : IEngineerRequestService
             .AsNoTracking()
             .FirstOrDefaultAsync(s => s.orderNumber == 1);
 
-        // Schedule. The validator guarantees both or neither; the end date is always ours.
-        DateTime? startDate = dto.startDate.HasValue
-            ? Contracting.Shared.Common.DateTimeHelper.ToCalendarDate(dto.startDate.Value)
-            : null;
-        var durationDays = dto.timeDuration ?? 0;
-
+        // No schedule here: whoever handles the request sets it afterwards, through take-action.
         var request = new EngineerRequest
         {
             RequestType    = "InternalRequest",
-            startDate      = startDate,
-            timeDuration   = durationDays,
-            endDate        = startDate?.AddDays(durationDays),
             EngineerId     = engineer.Id,
             assignToId     = assignToEngineerId,
             DepartmentId   = dto.DepartmentId,
@@ -1547,7 +1539,16 @@ public class EngineerRequestService : IEngineerRequestService
         //    return GenericResponse.FailureResult(_localizer[SharedResourcesKeys.TimeDurationMismatch]);
         //}
 
+        var isInternalRequest = request.RequestType == RequestTypeKeys.InternalRequest;
+
         bool timelineSet = actionDto.timeDuration.HasValue && actionDto.timeDuration != 0;
+        if (timelineSet && isInternalRequest)
+        {
+            var scheduleError = CompleteInternalSchedule(request, actionDto);
+            if (scheduleError is not null)
+                return GenericResponse.FailureResult(scheduleError);
+        }
+
         if (timelineSet)
         {
             request.timeDuration = actionDto.timeDuration!.Value;
@@ -1568,7 +1569,12 @@ public class EngineerRequestService : IEngineerRequestService
         // Skipped for workflow-driven requests: their status is owned by the current stage, so
         // flipping it here would leave the request showing a status its stage does not map to.
         // Assigning someone within a stage is fine — it just must not move the status.
-        if ((assignmentChanged || timelineSet) && !request.CurrentStageId.HasValue)
+        //
+        // An internal request is not started by the assignment alone: the assignee still has to say
+        // when they start and for how long, so it stays New until a schedule is set — the same as
+        // one assigned on create, by reassign or by assign-to-me.
+        var startsWork = timelineSet || (assignmentChanged && !isInternalRequest);
+        if (startsWork && !request.CurrentStageId.HasValue)
         {
             var s = await StatusResolver.LoadRequestStatusIdsAsync(_db);
             if (request.StatusId == s.New)
@@ -1715,6 +1721,39 @@ public class EngineerRequestService : IEngineerRequestService
         }
 
         return GenericResponse.SuccessResult(_localizer[SharedResourcesKeys.ActionTakenSuccess]);
+    }
+
+    /// <summary>Ten years. A sanity cap, so a mistyped duration cannot overflow the end date.</summary>
+    private const int MaxDurationDays = 3650;
+
+    /// <summary>
+    /// Checks the schedule sent for an internal request and fills in what the client left out: the
+    /// start date already saved, and an end date of start + duration in calendar days. An end date
+    /// the client did send is kept, because the web calculates it in working days.
+    /// Returns the error message, or null when the schedule is usable.
+    /// </summary>
+    private string? CompleteInternalSchedule(EngineerRequest request, TakeActionRequestDto dto)
+    {
+        var duration = dto.timeDuration!.Value;
+        var start = dto.startDate.HasValue
+            ? Contracting.Shared.Common.DateTimeHelper.ToCalendarDate(dto.startDate.Value)
+            : request.startDate;
+
+        // Clients send the saved schedule back with every action. That must never fail or change it.
+        var unchanged = duration == request.timeDuration && start == request.startDate;
+        if (!unchanged)
+        {
+            if (duration is < 1 or > MaxDurationDays)
+                return string.Format(_localizer[SharedResourcesKeys.DurationOutOfRange], 1, MaxDurationDays);
+            if (start is null)
+                return _localizer[SharedResourcesKeys.StartDateAndDurationRequiredTogether];
+        }
+
+        dto.startDate = start;
+        dto.endDate = dto.endDate.HasValue
+            ? Contracting.Shared.Common.DateTimeHelper.ToCalendarDate(dto.endDate.Value)
+            : unchanged ? request.endDate : start?.AddDays(duration);
+        return null;
     }
 
     // ---------------- WORKFLOW ACTIONS ----------------
@@ -4478,9 +4517,9 @@ public class EngineerRequestService : IEngineerRequestService
         // Move requests to InProgress when they have planning dates.
         // This covers requests whose start date has arrived and also requests with future planned dates.
         //
-        // Internal requests are stricter: their dates are set by the requester on create, so having
-        // dates does not mean anyone took the work. A New one moves only once it is assigned and its
-        // start day has arrived. (Dates set through take-action already move the status right there.)
+        // Internal requests are stricter: for a while the requester could set the dates on create, so
+        // a New one with dates may not have been taken by anyone. It moves only once it is assigned
+        // and its start day has arrived. (Dates set through take-action move the status right there.)
         if (inProgressStatusId.HasValue && newPendingStatusIds.Count > 0)
         {
             var startCandidates = await _db.EngineerRequests
