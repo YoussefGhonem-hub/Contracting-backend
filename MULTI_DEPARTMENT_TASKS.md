@@ -4,6 +4,10 @@
 **Backend branch:** `Ikram-CommentV1`
 **Audience:** Angular web developers (`sole_agent`) and mobile developers.
 
+> **Update:** the "one role everywhere" rule below (§1.2, §2, §3.3, §5.8, §6.7, §7) has been replaced. A
+> user can hold a different role in each department once `AppSettings:AllowMixedDepartmentRoles` is on.
+> See `DEPARTMENT_ROLES_PER_DEPARTMENT.md`. The rest of this document still applies.
+
 ---
 
 ## 1. What the client asked for
@@ -16,7 +20,7 @@ Two requirements, one feature:
    to the user, from all of their departments, in one list.** Each row must say which
    department it belongs to, so the user understands what the request is about.
 
-2. **One role everywhere.** *"A user must have the same role across all departments: either
+2. **One role everywhere** *(replaced, see the note above)*. *"A user must have the same role across all departments: either
    Team Leader or Employee."* A user can no longer be Team Leader in one department and an
    employee in another.
 
@@ -411,6 +415,8 @@ counts, and on click send `DepartmentIds=<that id>`.
 
 ### 5.8 Engineer dialog: enforce one role for all departments
 
+> Replaced: the dialog must accept a role per department. See `DEPARTMENT_ROLES_PER_DEPARTMENT.md`.
+
 [engineer-dialog.component.ts](../sole_agent/src/app/features/lookups/engineers/engineer-dialog/engineer-dialog.component.ts)
 currently lets the admin pick a role **per department row**
 (`departmentRoles: FormArray` of `{ departmentId, roleId }`, validator at line 665).
@@ -467,8 +473,8 @@ Same work, same order of priority:
    `branchId`, `branchNameEn`, `branchNameAr`, `isAssignedToMe`, `isCreatedByMe`,
    `isMyDepartment`, `myRoleInDepartment`, `visibilityReason`. All are additive and nullable;
    old clients keep working untouched.
-7. **Role display:** a user's role is now global. If any screen shows "your role in
-   department X", simplify it to one role for the user.
+7. **Role display:** *(replaced)* the role belongs to the department. See
+   `DEPARTMENT_ROLES_PER_DEPARTMENT.md`.
 8. **Team Leaders (§4.6):** add a "My team" filter using `Scope=MyTeam`, and on rows where
    `isRaisedByMyTeam` is true show `raisedByTeamMemberName`. The task calendar picks up the team's
    scheduled work automatically — no new call.
@@ -525,7 +531,7 @@ Set up a user who is in **two departments with the same role**, with tasks in bo
 - [ ] Repeat with the legacy mix (Team Leader in A, employee in B) → sees everything in A
       **and** their own work plus unassigned work in B.
 - [ ] Admin / SuperAdmin still see all requests, with department labels filled in.
-- [ ] Engineer dialog: two departments with **different** roles → blocked with a clear
+- [ ] Engineer dialog, while the setting is off: two departments with **different** roles → blocked with a clear
       message (client-side, and the backend message if it slips through).
 - [ ] Engineer dialog: two departments with the **same** role → saves.
 - [ ] The same department twice → blocked.

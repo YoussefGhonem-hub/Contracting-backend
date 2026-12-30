@@ -2,6 +2,7 @@ using Contracting.Application.Common;
 using Contracting.Application.Features.Users.Commands.LoginUserCommand;
 using Contracting.Shared.Resources;
 using Contracting.Domain.Entities;
+using Contracting.Infrustructure.Features.business;
 using Contracting.Infrustructure.Identity;
 using Contracting.Infrustructure.Persistence;
 using ErrorOr;
@@ -69,10 +70,18 @@ public sealed class RefreshTokenCommandHandler : IRequestHandler<RefreshTokenCom
         var branchId = engineer?.Department?.BranchId;
         var engineerId = engineer?.Id;
 
-        var roles = await _userManager.GetRolesAsync(user);
-        var (access, accessExp) = _tokens.GenerateAccessToken(user, roles, departmentId, engineerId, false, branchId);
+        var currency = engineer?.Department?.Branch?.currency;
 
-        var pair = new TokenPairResponse(access, accessExp, newRefreshPlain, newRefreshExp);
+        // A refreshed token must say the same things a fresh sign-in would.
+        if (engineer is not null)
+            await DepartmentRoleSync.SyncAsync(_userManager, _db, user, engineer.Id, ct);
+        var departmentHasTeamLead = departmentId.HasValue
+            && await _db.HasTeamLeadAsync(departmentId.Value, cancellationToken: ct);
+
+        var roles = await _userManager.GetRolesAsync(user);
+        var (access, accessExp) = _tokens.GenerateAccessToken(user, roles, departmentId, engineerId, departmentHasTeamLead, branchId, currency);
+
+        var pair = new TokenPairResponse(access, accessExp, newRefreshPlain, newRefreshExp, currency);
         return pair;
     }
 }

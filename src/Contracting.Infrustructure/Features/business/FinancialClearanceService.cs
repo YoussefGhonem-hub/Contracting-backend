@@ -137,23 +137,7 @@ namespace Contracting.Infrustructure.Features.business
                 var deptId = clearance.DepartmentId;
                 if (deptId.HasValue)
                 {
-                    var teamLeadUserId = await _db.EngineerDepartments
-                        .Where(ed => ed.DepartmentId == deptId.Value
-                                  && ed.Role != null
-                                  && ed.Role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer)
-                        .Select(ed => ed.Engineer!.ApplicationUserId)
-                        .FirstOrDefaultAsync();
-
-                    if (teamLeadUserId == Guid.Empty)
-                    {
-                        teamLeadUserId = await (from eng in _db.Engineers
-                                                join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                                join role in _db.Roles on userRole.RoleId equals role.Id
-                                                where eng.DepartmentId == deptId.Value
-                                                      && role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer
-                                                select eng.ApplicationUserId)
-                                           .FirstOrDefaultAsync();
-                    }
+                    var teamLeadUserId = (await _db.GetTeamLeadUserIdsAsync(deptId.Value)).FirstOrDefault();
 
                     if (teamLeadUserId != Guid.Empty)
                     {
@@ -375,23 +359,7 @@ namespace Contracting.Infrustructure.Features.business
 
             try
             {
-                var teamLeadUserId = await _db.EngineerDepartments
-                    .Where(ed => ed.DepartmentId == departmentId
-                              && ed.Engineer != null && !ed.Engineer.IsDeleted
-                              && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
-                    .Select(ed => ed.Engineer!.ApplicationUserId)
-                    .FirstOrDefaultAsync();
-
-                if (teamLeadUserId == Guid.Empty)
-                {
-                    teamLeadUserId = await (from eng in _db.Engineers
-                                            join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                            join role in _db.Roles on userRole.RoleId equals role.Id
-                                            where eng.DepartmentId == departmentId
-                                                  && role.Name == RoleNames.Teamleadengineer
-                                            select eng.ApplicationUserId)
-                                       .FirstOrDefaultAsync();
-                }
+                var teamLeadUserId = (await _db.GetTeamLeadUserIdsAsync(departmentId)).FirstOrDefault();
 
                 if (teamLeadUserId != Guid.Empty)
                 {
@@ -463,7 +431,10 @@ namespace Contracting.Infrustructure.Features.business
             var clearance = await query.FirstOrDefaultAsync();
 
             if (clearance is null) return Error.NotFound("FinancialClearance.NotFound", "Financial clearance not found.");
-            return MapToDto(clearance);
+            var dto = MapToDto(clearance);
+            dto.MyRoleInDepartment = await _db.GetRoleInDepartmentAsync(CurrentUser.UserId, clearance.DepartmentId);
+            dto.DepartmentHasTeamLead = clearance.DepartmentId.HasValue && await DepartmentHasTeamLeadAsync(clearance.DepartmentId.Value);
+            return dto;
         }
 
         /// <summary>
@@ -698,41 +669,11 @@ namespace Contracting.Infrustructure.Features.business
             };
         }
 
-        private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId)
-        {
-            var teamleadRoleName = Contracting.Shared.Constants.RoleNames.Teamleadengineer;
+        private Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId)
+            => _db.HasTeamLeadAsync(departmentId);
 
-            // A soft-deleted engineer cannot sign in, so one must not count as the department's
-            // lead: the department would look led while nobody could act on its requests.
-            var hasViaDepRole = await _db.EngineerDepartments
-                .AnyAsync(ed => ed.DepartmentId == departmentId
-                             && ed.Engineer != null && !ed.Engineer.IsDeleted
-                             && ed.Role != null && ed.Role.Name == teamleadRoleName);
-            if (hasViaDepRole) return true;
-
-            return await (from eng in _db.Engineers
-                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                          join role in _db.Roles on userRole.RoleId equals role.Id
-                          where eng.DepartmentId == departmentId && role.Name == teamleadRoleName
-                          select eng.Id).AnyAsync();
-        }
-
-        private async Task<bool> IsEngineerTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId)
-        {
-            var teamleadRoleName = Contracting.Shared.Constants.RoleNames.Teamleadengineer;
-
-            var isTeamLeadViaDeptRole = await _db.EngineerDepartments
-                .AnyAsync(ed => ed.EngineerId == engineerId
-                             && ed.DepartmentId == departmentId
-                             && ed.Role != null && ed.Role.Name == teamleadRoleName);
-            if (isTeamLeadViaDeptRole) return true;
-
-            return await (from eng in _db.Engineers
-                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                          join role in _db.Roles on userRole.RoleId equals role.Id
-                          where eng.Id == engineerId && eng.DepartmentId == departmentId && role.Name == teamleadRoleName
-                          select eng.Id).AnyAsync();
-        }
+        private Task<bool> IsEngineerTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId)
+            => _db.IsTeamLeadOfDepartmentAsync(engineerId, departmentId);
 
         // When a department has no team lead, there is nobody to run the "assign"/"submit" steps, so a
         // clearance can sit in New/MissingInformation forever. Lets any engineer belonging to that
@@ -771,76 +712,18 @@ namespace Contracting.Infrustructure.Features.business
             if (engineer == null)
                 return query.Where(r => false);
 
-            var teamLeadDeptIds = await (from ed in _db.EngineerDepartments
-                                         join role in _db.Roles on ed.RoleId equals role.Id
-                                         where ed.EngineerId == engineer.Id && role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer
-                                         select ed.DepartmentId)
-                                        .ToListAsync();
-
-            if (!teamLeadDeptIds.Any() && engineer.DepartmentId.HasValue)
-            {
-                var isTeamLeadViaRoles = await (from userRole in _db.UserRoles
-                                                join role in _db.Roles on userRole.RoleId equals role.Id
-                                                where userRole.UserId == engineer.ApplicationUserId
-                                                      && role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer
-                                                select role.Id).AnyAsync();
-                if (isTeamLeadViaRoles)
-                    teamLeadDeptIds.Add(engineer.DepartmentId.Value);
-            }
-
-            if (teamLeadDeptIds.Any())
-            {
-                return query.Where(r =>
-                    (r.DepartmentId.HasValue && teamLeadDeptIds.Contains(r.DepartmentId.Value))
-                    || r.AssignedToId == engineer.Id
-                    || r.RequestedById == engineer.Id);
-            }
-
-            var allEngineerDeptIds = await _db.EngineerDepartments
-                .Where(ed => ed.EngineerId == engineer.Id)
-                .Select(ed => ed.DepartmentId)
-                .ToListAsync();
-
-            if (engineer.DepartmentId.HasValue && !allEngineerDeptIds.Contains(engineer.DepartmentId.Value))
-                allEngineerDeptIds.Add(engineer.DepartmentId.Value);
-
-            if (!allEngineerDeptIds.Any())
-                return query.Where(r => r.RequestedById == engineer.Id || r.AssignedToId == engineer.Id);
-
-            // A soft-deleted engineer cannot act, so counting one as the lead would leave the
-            // department looking led while nobody can pick anything up — every member is then shown
-            // only what is already assigned to them. EngineerDepartments rows outlive the engineer's
-            // deletion, so this side has to say so; the legacy branch below reads _db.Engineers,
-            // where the global soft-delete filter already excludes them. Matches
-            // DepartmentHasTeamLeadAsync, which the workflow checks use.
-            var deptIdsWithTeamLead = await (from ed in _db.EngineerDepartments
-                                             join role in _db.Roles on ed.RoleId equals role.Id
-                                             where allEngineerDeptIds.Contains(ed.DepartmentId)
-                                                   && role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer
-                                                   && ed.Engineer != null && !ed.Engineer.IsDeleted
-                                             select ed.DepartmentId)
-                                            .Distinct()
-                                            .ToListAsync();
-
-            var legacyTeamLeadDeptIds = await (from eng in _db.Engineers
-                                               join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                                               join role in _db.Roles on userRole.RoleId equals role.Id
-                                               where allEngineerDeptIds.Contains(eng.DepartmentId ?? Guid.Empty)
-                                                     && role.Name == Contracting.Shared.Constants.RoleNames.Teamleadengineer
-                                               select eng.DepartmentId!.Value)
-                                              .Distinct()
-                                              .ToListAsync();
-
-            foreach (var id2 in legacyTeamLeadDeptIds.Where(id2 => !deptIdsWithTeamLead.Contains(id2)))
-                deptIdsWithTeamLead.Add(id2);
-
-            var deptsWithoutTeamLead = allEngineerDeptIds.Where(d => !deptIdsWithTeamLead.Contains(d)).ToList();
-            var deptsWithTeamLead = deptIdsWithTeamLead.Where(d => allEngineerDeptIds.Contains(d)).ToList();
+            // Decided per department, exactly like the feed: leading one department and being a
+            // member of another are both in scope, and whatever the feed lists can be opened.
+            var scope = await _db.GetDepartmentVisibilityScopeAsync(engineer.Id);
+            var ledDeptIds = scope.LedDepartmentIds;
+            var leaderlessDeptIds = scope.LeaderlessDepartmentIds;
+            var teamMemberIds = scope.TeamMemberIds;
 
             return query.Where(r =>
-                (r.DepartmentId.HasValue && deptsWithoutTeamLead.Contains(r.DepartmentId.Value)
-                    && (r.AssignedToId == null || r.AssignedToId == Guid.Empty || r.AssignedToId == engineer.Id))
-                || (r.DepartmentId.HasValue && deptsWithTeamLead.Contains(r.DepartmentId.Value) && r.AssignedToId == engineer.Id)
+                (r.DepartmentId.HasValue && ledDeptIds.Contains(r.DepartmentId.Value))
+                || (r.RequestedById.HasValue && teamMemberIds.Contains(r.RequestedById.Value))
+                || (r.DepartmentId.HasValue && leaderlessDeptIds.Contains(r.DepartmentId.Value)
+                    && (r.AssignedToId == null || r.AssignedToId == Guid.Empty))
                 || r.AssignedToId == engineer.Id
                 || r.RequestedById == engineer.Id);
         }

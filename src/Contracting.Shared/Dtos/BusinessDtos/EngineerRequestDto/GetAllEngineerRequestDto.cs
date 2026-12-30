@@ -12,6 +12,16 @@ namespace Contracting.Shared.BusinessDtos.EngineerRequestDto
 {
     public class GetAllEngineerRequestDto
     {
+        /// <summary>
+        /// Role the caller holds in this request's department, or null when they are not a member.
+        /// Decide which actions to offer from this, not from the roles in the token: the same user
+        /// can lead one department and be an ordinary engineer in another. Filled by get-by-id only.
+        /// </summary>
+        public string? MyRoleInDepartment { get; set; }
+
+        /// <summary>Whether this request's department has a team leader. Filled by get-by-id only.</summary>
+        public bool? DepartmentHasTeamLead { get; set; }
+
         public string RequestType { get; set; } = "EngineerRequest";
         public Guid? Id { get; set; }
         public Guid? ProjectId { get; set; }

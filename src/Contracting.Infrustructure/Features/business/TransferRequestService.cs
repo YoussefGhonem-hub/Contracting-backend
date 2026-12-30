@@ -266,7 +266,10 @@ namespace Contracting.Infrustructure.Features.business
                 .FirstOrDefaultAsync(r => r.Id == id && !r.IsDeleted);
 
             if (request is null) return Error.NotFound("TransferRequest.NotFound", "Transfer request not found.");
-            return MapToDto(request);
+            var dto = MapToDto(request);
+            dto.MyRoleInDepartment = await _db.GetRoleInDepartmentAsync(CurrentUser.UserId, request.DepartmentId);
+            dto.DepartmentHasTeamLead = request.DepartmentId.HasValue && await DepartmentHasTeamLeadAsync(request.DepartmentId.Value);
+            return dto;
         }
 
         /// <summary>
@@ -425,41 +428,13 @@ namespace Contracting.Infrustructure.Features.business
         /// cannot sign in, so one must not count — the department would look led while nobody
         /// could act on its requests.
         /// </summary>
-        private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId)
-        {
-            var viaDeptRole = await _db.EngineerDepartments
-                .AnyAsync(ed => ed.DepartmentId == departmentId
-                             && ed.Engineer != null && !ed.Engineer.IsDeleted
-                             && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer);
-            if (viaDeptRole) return true;
-
-            return await (from eng in _db.Engineers
-                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                          join role in _db.Roles on userRole.RoleId equals role.Id
-                          where eng.DepartmentId == departmentId
-                                && role.Name == RoleNames.Teamleadengineer
-                          select eng.Id).AnyAsync();
-        }
+        private Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId)
+            => _db.HasTeamLeadAsync(departmentId);
 
         /// <summary>Mirrors <see cref="DepartmentHasTeamLeadAsync"/> for a single engineer, so the
         /// two can never disagree about who leads a department.</summary>
-        private async Task<bool> IsEngineerTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId)
-        {
-            var viaDeptRole = await _db.EngineerDepartments
-                .AnyAsync(ed => ed.EngineerId == engineerId
-                             && ed.DepartmentId == departmentId
-                             && ed.Engineer != null && !ed.Engineer.IsDeleted
-                             && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer);
-            if (viaDeptRole) return true;
-
-            return await (from eng in _db.Engineers
-                          join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                          join role in _db.Roles on userRole.RoleId equals role.Id
-                          where eng.Id == engineerId
-                                && eng.DepartmentId == departmentId
-                                && role.Name == RoleNames.Teamleadengineer
-                          select eng.Id).AnyAsync();
-        }
+        private Task<bool> IsEngineerTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId)
+            => _db.IsTeamLeadOfDepartmentAsync(engineerId, departmentId);
 
         // ---------------- COST CONTROL / FINANCE LINE REVIEW ----------------
 

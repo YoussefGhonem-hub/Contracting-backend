@@ -880,24 +880,8 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
     /// that nobody satisfied: every member was told only the team lead may act, and the supposed
     /// lead was not recognised as one. Nobody could action the stage at all.
     /// </summary>
-    private async Task<bool> IsTeamLeadOfAsync(Guid engineerId, Guid departmentId, CancellationToken cancellationToken)
-    {
-        var viaDeptRole = await _db.EngineerDepartments.AsNoTracking()
-            .AnyAsync(ed => ed.EngineerId == engineerId
-                         && ed.DepartmentId == departmentId
-                         && ed.Engineer != null && !ed.Engineer.IsDeleted
-                         && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
-                      cancellationToken);
-        if (viaDeptRole) return true;
-
-        return await (from eng in _db.Engineers
-                      join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                      join role in _db.Roles on userRole.RoleId equals role.Id
-                      where eng.Id == engineerId
-                            && eng.DepartmentId == departmentId
-                            && role.Name == RoleNames.Teamleadengineer
-                      select eng.Id).AnyAsync(cancellationToken);
-    }
+    private Task<bool> IsTeamLeadOfAsync(Guid engineerId, Guid departmentId, CancellationToken cancellationToken)
+        => _db.IsTeamLeadOfDepartmentAsync(engineerId, departmentId, cancellationToken);
 
     private async Task<bool> IsMemberOfAsync(Guid engineerId, Guid departmentId, CancellationToken cancellationToken)
         => await _db.EngineerDepartments.AsNoTracking()
@@ -909,25 +893,8 @@ public class RequestWorkflowEngine : IRequestWorkflowEngine
     /// Does this department have a team lead who could actually act? Mirrors
     /// <see cref="IsTeamLeadOfAsync"/> exactly — see the note there for why that matters.
     /// </summary>
-    private async Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId, CancellationToken cancellationToken)
-    {
-        // A soft-deleted engineer cannot sign in, so counting one as the department's lead makes
-        // the department look led while nobody can actually act on its stage. The soft-delete
-        // filter already excludes them from _db.Engineers below; EngineerDepartments rows survive
-        // their engineer's deletion, so that side has to say so explicitly.
-        var viaDeptRole = await _db.EngineerDepartments.AsNoTracking()
-            .AnyAsync(ed => ed.DepartmentId == departmentId
-                         && ed.Engineer != null && !ed.Engineer.IsDeleted
-                         && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer,
-                      cancellationToken);
-        if (viaDeptRole) return true;
-
-        return await (from eng in _db.Engineers
-                      join userRole in _db.UserRoles on eng.ApplicationUserId equals userRole.UserId
-                      join role in _db.Roles on userRole.RoleId equals role.Id
-                      where eng.DepartmentId == departmentId && role.Name == RoleNames.Teamleadengineer
-                      select eng.Id).AnyAsync(cancellationToken);
-    }
+    private Task<bool> DepartmentHasTeamLeadAsync(Guid departmentId, CancellationToken cancellationToken)
+        => _db.HasTeamLeadAsync(departmentId, cancellationToken: cancellationToken);
 
     // ---------------- PARTNER ROUTING ----------------
 

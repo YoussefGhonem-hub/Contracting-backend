@@ -19,6 +19,11 @@ namespace Contracting.Shared.Dtos.MasterDtos.EngineerDto
         public DateTime? EffectiveDate { get; set; }
         public Guid ApplicationUserId { get; set; }
         public List<RoleDropDownDto>? Roles { get; set; }
+        /// <summary>
+        /// Role held in the department being listed; only filled by the by-department list, and null
+        /// for engineers with no department-role row. <see cref="Roles"/> is the union over all departments.
+        /// </summary>
+        public string? RoleInDepartment { get; set; }
         public Guid? DepartmentId { get; set; }
         public GetDepartmentDto? Department { get; set; }
 

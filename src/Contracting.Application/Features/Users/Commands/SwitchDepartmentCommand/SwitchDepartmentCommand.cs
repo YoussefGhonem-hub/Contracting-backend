@@ -78,19 +78,9 @@ public class SwitchDepartmentCommandHandler : IRequestHandler<SwitchDepartmentCo
         engineer.DepartmentId = request.DepartmentId;
         await _db.SaveChangesAsync(cancellationToken);
 
-        // The user's department role is the same in every department, so switching must not
-        // change it. Only add the role when it is missing (legacy accounts set up before the
-        // uniform-role rule).
-        var newRoleName = engineerDepartment.Role?.Name;
-        var currentRoles = await _userManager.GetRolesAsync(user);
-        if (RoleNames.IsDepartmentRole(newRoleName) && !currentRoles.Contains(newRoleName!))
-        {
-            var staleRoles = currentRoles.Where(RoleNames.IsDepartmentRole).ToList();
-            if (staleRoles.Any())
-                await _userManager.RemoveFromRolesAsync(user, staleRoles);
-
-            await _userManager.AddToRoleAsync(user, newRoleName!);
-        }
+        // Switching changes the context only, never the roles: the token keeps every role the user
+        // holds across their departments.
+        await DepartmentRoleSync.SyncAsync(_userManager, _db, user, engineer.Id, cancellationToken);
 
         // Get branch (include Branch for currency)
         var department = await _db.Departmentes

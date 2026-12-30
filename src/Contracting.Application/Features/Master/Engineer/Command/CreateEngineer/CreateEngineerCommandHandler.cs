@@ -8,6 +8,7 @@ using ErrorOr;
 using MediatR;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Localization;
 using Contracting.Shared.Dtos.MasterDtos.EngineerDto;
 
@@ -20,33 +21,37 @@ namespace Contracting.Application.Features.Master.Engineer.Command.CreateEnginee
         private readonly RoleManager<ApplicationRole> _roleManager;
         private readonly IStringLocalizer<SharedResources> _localizer;
         private readonly IPartnerService _partners;
+        private readonly IConfiguration _configuration;
 
 
-        public CreateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer, IPartnerService partners)
+        public CreateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer, IPartnerService partners, IConfiguration configuration)
         {
             _service = service;
             _userManager = userManager;
             _roleManager = roleManager;
             _localizer = localizer;
             _partners = partners;
+            _configuration = configuration;
         }
 
         public async Task<ErrorOr<GetEngineerDto>> Handle(CreateEngineerCommand request, CancellationToken cancellationToken)
         {
-            // A user holds the same role in every department they belong to, so that their
-            // request feed can span all of them without a department switch.
-            var uniformRole = await EngineerDepartmentRoleRules.ValidateAsync(
+            var rolesToSave = await EngineerDepartmentRoleRules.ValidateAsync(
                 request.Engineer.DepartmentRoles,
                 request.Engineer.Roles,
+                EngineerDepartmentRoleRules.AllowsMixedDepartmentRoles(_configuration),
                 _roleManager,
                 cancellationToken);
-            if (uniformRole.IsError)
-                return uniformRole.Errors;
+            if (rolesToSave.IsError)
+                return rolesToSave.Errors;
 
             // Get the Teamlead-engineer role ID by looking up the role name
             var teamleadRole = await _roleManager.Roles.FirstOrDefaultAsync(r => r.Name == RoleNames.Teamleadengineer);
 
-            if (teamleadRole != null && request.Engineer.Roles.Contains(teamleadRole.Id))
+            // The global role only speaks for the active department when no department row does; the
+            // rows are checked one by one below.
+            if (teamleadRole != null && request.Engineer.Roles.Contains(teamleadRole.Id)
+                && request.Engineer.DepartmentRoles?.Any(d => d.DepartmentId == request.Engineer.DepartmentId) != true)
             {
                 var hasManager = await _service.CheckDepartmentHaveManagerAsync(request.Engineer.DepartmentId);
                 if (hasManager) 
@@ -85,7 +90,7 @@ namespace Contracting.Application.Features.Master.Engineer.Command.CreateEnginee
                 return Error.Validation("General.Validation", Result.Errors.Select(e => e.Description).FirstOrDefault() ?? _localizer[SharedResourcesKeys.InvalidCredentials]);
 
             // Update roles using the service method
-            await _service.UpdateUserRolesAsync(user.Id, request.Engineer.Roles);
+            await _service.UpdateUserRolesAsync(user.Id, rolesToSave.Value);
 
             // Create Engineer
             var engineer = await _service.CreateEngineerAsync(request.Engineer, user.Id);

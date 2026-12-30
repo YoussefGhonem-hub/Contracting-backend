@@ -9,6 +9,16 @@ namespace Contracting.Shared.BusinessDtos.TransferRequestDto
 {
     public class GetTransferRequestDto
     {
+        /// <summary>
+        /// Role the caller holds in this request's department, or null when they are not a member.
+        /// Decide which actions to offer from this, not from the roles in the token: the same user
+        /// can lead one department and be an ordinary engineer in another. Filled by get-by-id only.
+        /// </summary>
+        public string? MyRoleInDepartment { get; set; }
+
+        /// <summary>Whether this request's department has a team leader. Filled by get-by-id only.</summary>
+        public bool? DepartmentHasTeamLead { get; set; }
+
         public Guid Id { get; set; }
         public string? RequestNumber { get; set; }
         public DateTime RequestDate { get; set; }

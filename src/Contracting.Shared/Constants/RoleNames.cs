@@ -29,10 +29,10 @@ namespace Contracting.Shared.Constants
         };
 
         /// <summary>
-        /// Roles that can be held inside a department. An engineer carries exactly one of
-        /// these, and the same one in every department they belong to: either Team Leader
-        /// (<see cref="Teamleadengineer"/>) or employee (<see cref="Siteengineer"/> /
-        /// <see cref="Officeengineer"/>).
+        /// Roles that can be held inside a department. An engineer carries exactly one of these
+        /// per department, and it may differ from one department to the next: Team Leader
+        /// (<see cref="Teamleadengineer"/>) in one, employee (<see cref="Siteengineer"/> /
+        /// <see cref="Officeengineer"/>) in another.
         /// </summary>
         public static readonly string[] DepartmentRoles = new[]
         {

@@ -831,23 +831,21 @@ namespace Contracting.Infrustructure.Features.business
 
         private sealed record UserFilterContext(
             bool IsAdmin,
-            bool IsTeamLead,
             bool IsOfficeEngineer,
             Guid? UserId,
             Guid? EngineerId,
-            Guid? DepartmentId);
+            List<Guid> LedDepartmentIds);
 
         private async Task<UserFilterContext> GetUserFilterContextAsync(CancellationToken cancellationToken)
         {
             var roles = CurrentUser.Roles;
             var isAdmin = roles.Any(r => r.Equals(RoleNames.SuperAdmin, StringComparison.OrdinalIgnoreCase)
                                       || r.Equals(RoleNames.Admin, StringComparison.OrdinalIgnoreCase));
-            var isTeamLead = roles.Any(r => r.Equals(RoleNames.Teamleadengineer, StringComparison.OrdinalIgnoreCase));
             var isOfficeEngineer = roles.Any(r => r.Equals(RoleNames.Officeengineer, StringComparison.OrdinalIgnoreCase));
 
             var currentUserId = CurrentUser.Id;
             Guid? engineerId = null;
-            Guid? departmentId = null;
+            var ledDepartmentIds = new List<Guid>();
 
             if (currentUserId.HasValue && !isAdmin)
             {
@@ -858,11 +856,11 @@ namespace Contracting.Infrustructure.Features.business
                 if (engineer != null)
                 {
                     engineerId = engineer.Id;
-                    departmentId = engineer.DepartmentId;
+                    ledDepartmentIds = await _db.GetLedDepartmentIdsAsync(engineer.Id, cancellationToken);
                 }
             }
 
-            return new UserFilterContext(isAdmin, isTeamLead, isOfficeEngineer, currentUserId, engineerId, departmentId);
+            return new UserFilterContext(isAdmin, isOfficeEngineer, currentUserId, engineerId, ledDepartmentIds);
         }
 
         private IQueryable<EngineerRequest> ApplyRoleFilter(IQueryable<EngineerRequest> query, UserFilterContext context)
@@ -871,19 +869,21 @@ namespace Contracting.Infrustructure.Features.business
             if (context.IsAdmin)
                 return query;
 
-            // TeamLead: Filter by department
-            if (context.IsTeamLead && context.DepartmentId.HasValue)
-                return query.Where(r => r.DepartmentId == context.DepartmentId.Value);
+            var ledDepartmentIds = context.LedDepartmentIds;
+            var userId = context.UserId;
+            var engineerId = context.EngineerId;
 
-            // Office-engineer: Filter by assigned to them or they created
+            // Office-engineer: assigned to them or created by them, plus everything in any
+            // department they lead when they are a team leader somewhere else.
             if (context.IsOfficeEngineer)
-            {
-                var userId = context.UserId;
-                var engineerId = context.EngineerId;
-                return query.Where(r => r.assignToId == userId 
+                return query.Where(r => r.assignToId == userId
                                      || r.assignToId == engineerId
-                                     || r.EngineerId == engineerId);
-            }
+                                     || r.EngineerId == engineerId
+                                     || (r.DepartmentId.HasValue && ledDepartmentIds.Contains(r.DepartmentId.Value)));
+
+            // TeamLead: every department they lead
+            if (ledDepartmentIds.Count > 0)
+                return query.Where(r => r.DepartmentId.HasValue && ledDepartmentIds.Contains(r.DepartmentId.Value));
 
             // Default: No access (return empty)
             return query.Where(r => false);

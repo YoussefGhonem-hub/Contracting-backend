@@ -31,6 +31,7 @@ namespace Contracting.Infrustructure.Inteface
         Task<List<GetEngineerDropDownDto>> GetEngineerDropdownAsync(Guid departmentId);
         Task<List<GetEngineerProjectDto>> GetEngineerProjectsAsync(Guid engineerId, Guid? branchId = null);
         Task<bool> CheckDepartmentHaveManagerAsync(Guid departmentId, Guid? excludeEngineerId = null);
+        Task<bool> IsTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId);
 
         /// <summary>
         /// The engineer's current department, or null when they have none. Used when validating a

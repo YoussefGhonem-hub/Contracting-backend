@@ -155,12 +155,28 @@ Run against `db_ac60b4_uatv2` through the real service, signed in as an Egypt Of
 
 All test requests were hard-deleted afterwards; UAT holds no leftover rows.
 
-## 6. Checklist
+## 6. Start date, duration and end date
+
+`POST /api/EngineerRequest/internal` accepts two more optional form keys:
+
+| Key | Type | Notes |
+|---|---|---|
+| `startDate` | date | e.g. `2026-05-18` |
+| `timeDuration` | int | calendar days, 1 to 3650 |
+
+Send both or neither; anything else is a 400. **Do not send an end date**: the server calculates `endDate = startDate + timeDuration` (18 May + 5 days = 23 May) and returns `startDate`, `timeDuration` and `endDate` in the create response, the details and the internal list. To preview it on the form, use the same formula.
+
+Status: the dates alone do not start the request. It stays New until it is assigned **and** its start day has arrived, then moves to In Progress automatically. An In Progress request becomes Delayed the day after `endDate`.
+
+No migration: the columns already existed.
+
+## 7. Checklist
 
 **Front-end**
 - [ ] Read `hasSpecialFields` on the department dropdown and load `GET /api/Department/{id}/special-fields` when true.
 - [ ] Reuse the site-engineer special-field form; submit via the indexed `FormData` keys above.
 - [ ] Clear collected rows when the user switches department (otherwise `DepartmentSpecialField.WrongDepartment`).
+- [ ] Add start date and duration inputs, with a read-only calculated end date.
 - [ ] Render the fields on the internal-request details and list screens; sort by `rowIndex` then `order`.
 
 **Mobile**

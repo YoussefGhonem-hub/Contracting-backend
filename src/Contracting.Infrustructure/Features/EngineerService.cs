@@ -1,4 +1,5 @@
-﻿using Contracting.Shared.Resources;
+﻿using Contracting.Infrustructure.Features.business;
+using Contracting.Shared.Resources;
 using Contracting.Domain.Entities;
 using Contracting.Domain.Entities.master;
 using Contracting.Shared.CurrentUser;
@@ -227,6 +228,14 @@ namespace Contracting.Infrustructure.Features
                         g => g.Key,
                         g => g.Select(x => new RoleDropDownDto { Id = x.RoleId, Name = x.RoleName }).ToList());
 
+                // Role each of them holds in the department being listed. dto.Roles is the union of
+                // their roles everywhere, so it cannot tell who leads *this* department.
+                var engineerIds = engineers.Select(e => e.Id).ToList();
+                var roleInDepartment = await _db.EngineerDepartments
+                    .Where(ed => ed.DepartmentId == departmentId && engineerIds.Contains(ed.EngineerId))
+                    .Select(ed => new { ed.EngineerId, RoleName = ed.Role!.Name })
+                    .ToDictionaryAsync(x => x.EngineerId, x => x.RoleName);
+
                 // Map to DTOs and assign roles
                 var engineerDtos = engineers.Select(engineer =>
                 {
@@ -234,6 +243,7 @@ namespace Contracting.Infrustructure.Features
                     dto.Roles = userRolesDict.ContainsKey(engineer.ApplicationUserId)
                         ? userRolesDict[engineer.ApplicationUserId]
                         : new List<RoleDropDownDto>();
+                    dto.RoleInDepartment = roleInDepartment.GetValueOrDefault(engineer.Id);
                     dto.Projects = MapEngineerProjects(engineer.EngineerProjects);
                     // Partner names are not properties of the engineer, so Mapster cannot find
                     // them; set from the included navigation.
@@ -575,22 +585,11 @@ namespace Contracting.Infrustructure.Features
             Features = ep.Features?.Select(f => f.Feature).ToList() ?? new List<string>()
         };
 
-        public async Task<bool> CheckDepartmentHaveManagerAsync(Guid departmentId, Guid? excludeEngineerId = null)
-        {
-            var query = from engineer in _db.Engineers
-                        join userRole in _db.UserRoles on engineer.ApplicationUserId equals userRole.UserId
-                        join role in _db.Roles on userRole.RoleId equals role.Id
-                        where engineer.DepartmentId == departmentId && role.Name == RoleNames.Teamleadengineer
-                        select engineer;
+        public Task<bool> CheckDepartmentHaveManagerAsync(Guid departmentId, Guid? excludeEngineerId = null)
+            => _db.HasTeamLeadAsync(departmentId, excludeEngineerId);
 
-            // Exclude the current engineer being updated
-            if (excludeEngineerId.HasValue)
-            {
-                query = query.Where(e => e.Id != excludeEngineerId.Value);
-            }
-
-            return await query.AnyAsync();
-        }
+        public Task<bool> IsTeamLeadOfDepartmentAsync(Guid engineerId, Guid departmentId)
+            => _db.IsTeamLeadOfDepartmentAsync(engineerId, departmentId);
 
         public async Task ReplaceEngineerDepartmentsAsync(Guid engineerId, List<DepartmentRoleDto> departmentRoles)
         {
@@ -658,7 +657,41 @@ namespace Contracting.Infrustructure.Features
             await _db.Database.ExecuteSqlInterpolatedAsync(
                 $"DELETE FROM master.EngineerDepartments WHERE Id = {engineerDepartment.Id}");
 
+            await DropRolesAndContextOfRemovedDepartmentAsync(engineerId, departmentId);
+
             return GenericResponse.SuccessResult(_localizer[SharedResourcesKeys.DepartmentRemoveSuccess]);
+        }
+
+        /// <summary>
+        /// The removed department may have been the active one, or the only one where the engineer held
+        /// a given role. Left behind, those two (Engineers.DepartmentId + the identity role) read as a
+        /// legacy membership, and a former team leader would keep leading the department they left.
+        /// </summary>
+        private async Task DropRolesAndContextOfRemovedDepartmentAsync(Guid engineerId, Guid removedDepartmentId)
+        {
+            var remaining = await _db.EngineerDepartments
+                .Where(ed => ed.EngineerId == engineerId)
+                .Select(ed => new { ed.DepartmentId, ed.RoleId })
+                .ToListAsync();
+            if (remaining.Count == 0) return;
+
+            var engineer = await _db.Engineers.FirstOrDefaultAsync(e => e.Id == engineerId);
+            if (engineer is null) return;
+
+            if (engineer.DepartmentId == removedDepartmentId)
+                engineer.DepartmentId = remaining[0].DepartmentId;
+
+            var heldRoleIds = remaining.Select(r => r.RoleId).ToList();
+            var staleRoles = await (from userRole in _db.UserRoles
+                                    join role in _db.Roles on userRole.RoleId equals role.Id
+                                    where userRole.UserId == engineer.ApplicationUserId
+                                          && !heldRoleIds.Contains(role.Id)
+                                          && RoleNames.DepartmentRoles.Contains(role.Name)
+                                    select userRole)
+                                   .ToListAsync();
+            _db.UserRoles.RemoveRange(staleRoles);
+
+            await _db.SaveChangesAsync();
         }
     }
 }

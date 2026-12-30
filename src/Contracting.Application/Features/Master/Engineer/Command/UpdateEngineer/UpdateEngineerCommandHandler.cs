@@ -7,6 +7,7 @@ using ErrorOr;
 using MediatR;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Localization;
 using Contracting.Shared.Dtos.MasterDtos.EngineerDto;
 
@@ -19,30 +20,33 @@ namespace Contracting.Application.Features.Master.Engineer.Command.UpdateEnginee
         private readonly RoleManager<ApplicationRole> _roleManager;
         private readonly IStringLocalizer<SharedResources> _localizer;
         private readonly IPartnerService _partners;
+        private readonly IConfiguration _configuration;
 
-        public UpdateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer, IPartnerService partners)
+        public UpdateEngineerCommandHandler(IEngineerService service, UserManager<ApplicationUser> userManager, RoleManager<ApplicationRole> roleManager, IStringLocalizer<SharedResources> localizer, IPartnerService partners, IConfiguration configuration)
         {
             _service = service;
             _userManager = userManager;
             _roleManager = roleManager;
             _localizer = localizer;
             _partners = partners;
+            _configuration = configuration;
         }
 
         public async Task<ErrorOr<GetEngineerDto>> Handle(UpdateEngineerCommand request, CancellationToken cancellationToken)
         {
-            // A user holds the same role in every department they belong to, so that their
-            // request feed can span all of them without a department switch.
-            var uniformRole = await EngineerDepartmentRoleRules.ValidateAsync(
+            var rolesToSave = await EngineerDepartmentRoleRules.ValidateAsync(
                 request.Engineer.DepartmentRoles,
                 request.Engineer.Roles,
+                EngineerDepartmentRoleRules.AllowsMixedDepartmentRoles(_configuration),
                 _roleManager,
                 cancellationToken);
-            if (uniformRole.IsError)
-                return uniformRole.Errors;
+            if (rolesToSave.IsError)
+                return rolesToSave.Errors;
 
             // Only when changing department and engineer has Teamlead role, ensure department has no existing manager
-            if (request.Engineer.ChangeDepartmentId.HasValue && request.Engineer.ChangeDepartmentId != Guid.Empty)
+            // (the global role only speaks for that department when no department row does; the rows are checked below)
+            if (request.Engineer.ChangeDepartmentId.HasValue && request.Engineer.ChangeDepartmentId != Guid.Empty
+                && request.Engineer.DepartmentRoles?.Any(d => d.DepartmentId == request.Engineer.ChangeDepartmentId) != true)
             {
                 var teamleadRole = await _roleManager.Roles.FirstOrDefaultAsync(r => r.Name == RoleNames.Teamleadengineer, cancellationToken);
 
@@ -63,6 +67,10 @@ namespace Contracting.Application.Features.Master.Engineer.Command.UpdateEnginee
                 {
                     foreach (var dr in request.Engineer.DepartmentRoles.Where(d => d.RoleId == teamleadRoleForDepts.Id))
                     {
+                        // Already leading it: nothing is being taken over, so other edits stay possible.
+                        if (await _service.IsTeamLeadOfDepartmentAsync(request.Engineer.Id, dr.DepartmentId))
+                            continue;
+
                         var hasManager = await _service.CheckDepartmentHaveManagerAsync(dr.DepartmentId, request.Engineer.Id);
                         if (hasManager)
                             return Error.Validation("Department.ManagerExists", $"Department already has a TeamLead.");
@@ -89,7 +97,7 @@ namespace Contracting.Application.Features.Master.Engineer.Command.UpdateEnginee
                 return Error.NotFound("Engineer not found.");
 
             // Update the user roles
-            await _service.UpdateUserRolesAsync(request.Engineer.ApplicationUserId, request.Engineer.Roles);
+            await _service.UpdateUserRolesAsync(request.Engineer.ApplicationUserId, rolesToSave.Value);
 
             // Update department-role assignments if provided
             if (request.Engineer.DepartmentRoles != null)

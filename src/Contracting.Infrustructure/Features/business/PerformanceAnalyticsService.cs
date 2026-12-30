@@ -27,14 +27,14 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
 
         // Resolve which engineer IDs the caller is allowed to see (returnIds) vs. who to rank
         // against for Top Performer (rankingPoolIds — always a superset of returnIds).
-        var (returnIds, rankingPoolIds, deptName) = await ResolveAllowedEngineersAsync(filter, ct);
+        var (returnIds, rankingPoolIds, deptName, scopeDeptIds) = await ResolveAllowedEngineersAsync(filter, ct);
         if (returnIds is null)
             return Error.Forbidden("Performance.Forbidden", "You do not have access to this data.");
 
         // Split the ranking pool by role and compute metrics for everyone in it — ranking must run
         // against the full peer group, not just whoever the response will return.
-        var rankingSiteIds   = await FilterByRoleAsync(rankingPoolIds, RoleNames.Siteengineer,   ct);
-        var rankingOfficeIds = await FilterByRoleAsync(rankingPoolIds, RoleNames.Officeengineer, ct);
+        var rankingSiteIds   = await FilterByRoleAsync(rankingPoolIds, scopeDeptIds, RoleNames.Siteengineer,   ct);
+        var rankingOfficeIds = await FilterByRoleAsync(rankingPoolIds, scopeDeptIds, RoleNames.Officeengineer, ct);
 
         // Each engineer's own analysis start date is resolved inside these builders: an explicit
         // FromDate filter wins for everyone, otherwise it falls back per-engineer to EffectiveDate,
@@ -81,7 +81,9 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
     //     scope, narrowed by filter.EngineerId when provided).
     //   - rankingPoolIds: the full peer group to rank against (same access scope, WITHOUT the
     //     engineerId narrowing) — always a superset of returnIds.
-    private async Task<(List<Guid>? returnIds, List<Guid> rankingPoolIds, string? deptName)> ResolveAllowedEngineersAsync(
+    //   - scopeDeptIds: the departments the figures are about, or null for "all of them". A role is
+    //     held per department, so this is what decides whether someone counts as a site/office engineer.
+    private async Task<(List<Guid>? returnIds, List<Guid> rankingPoolIds, string? deptName, List<Guid>? scopeDeptIds)> ResolveAllowedEngineersAsync(
         PerformanceAnalyticsFilterDto filter, CancellationToken ct)
     {
         var roles = CurrentUser.Roles;
@@ -130,30 +132,25 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
             if (filter.EngineerId.HasValue)
                 returnIds = rankingPoolIds.Where(id => id == filter.EngineerId.Value).ToList();
 
-            return (returnIds, rankingPoolIds, deptName);
+            return (returnIds, rankingPoolIds, deptName,
+                filter.DepartmentId.HasValue ? new List<Guid> { filter.DepartmentId.Value } : null);
         }
 
         // ── Team Lead ──────────────────────────────────────────────────────
         if (isTeamLead)
         {
             if (!Guid.TryParse(CurrentUser.UserId, out var userId))
-                return (null, new List<Guid>(), null);
+                return (null, new List<Guid>(), null, null);
 
             var leadEngineer = await _db.Engineers
                 .FirstOrDefaultAsync(e => e.ApplicationUserId == userId && !e.IsDeleted, ct);
-            if (leadEngineer is null) return (null, new List<Guid>(), null);
+            if (leadEngineer is null) return (null, new List<Guid>(), null, null);
 
             // A team lead can lead more than one department via EngineerDepartments — the legacy
             // single Engineer.DepartmentId is only a fallback for engineers never migrated to it.
-            var leadDeptIds = await _db.EngineerDepartments
-                .Where(ed => ed.EngineerId == leadEngineer.Id && ed.Role != null && ed.Role.Name == RoleNames.Teamleadengineer)
-                .Select(ed => ed.DepartmentId)
-                .ToListAsync(ct);
+            var leadDeptIds = await _db.GetLedDepartmentIdsAsync(leadEngineer.Id, ct);
 
-            if (!leadDeptIds.Any() && leadEngineer.DepartmentId.HasValue)
-                leadDeptIds.Add(leadEngineer.DepartmentId.Value);
-
-            if (!leadDeptIds.Any()) return (new List<Guid>(), new List<Guid>(), null);
+            if (!leadDeptIds.Any()) return (new List<Guid>(), new List<Guid>(), null, null);
 
             // Narrow to one of the lead's own departments if requested
             if (filter.DepartmentId.HasValue)
@@ -178,19 +175,19 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
             if (filter.EngineerId.HasValue)
                 returnIds = rankingPoolIds.Where(id => id == filter.EngineerId.Value).ToList();
 
-            return (returnIds, rankingPoolIds, deptName);
+            return (returnIds, rankingPoolIds, deptName, leadDeptIds);
         }
 
         // ── Site/Office Engineer — see only self, but rank against their department peers ──
         if (isSelf)
         {
             if (!Guid.TryParse(CurrentUser.UserId, out var userId))
-                return (null, new List<Guid>(), null);
+                return (null, new List<Guid>(), null, null);
 
             var engineer = await _db.Engineers
                 .Include(e => e.Department)
                 .FirstOrDefaultAsync(e => e.ApplicationUserId == userId && !e.IsDeleted, ct);
-            if (engineer is null) return (null, new List<Guid>(), null);
+            if (engineer is null) return (null, new List<Guid>(), null, null);
 
             var deptIds = await _db.EngineerDepartments
                 .Where(ed => ed.EngineerId == engineer.Id)
@@ -211,16 +208,16 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
                     .ToListAsync(ct)
                 : new List<Guid> { engineer.Id };
 
-            return (new List<Guid> { engineer.Id }, rankingPoolIds, engineer.Department?.nameEn);
+            return (new List<Guid> { engineer.Id }, rankingPoolIds, engineer.Department?.nameEn, null);
         }
 
-        return (null, new List<Guid>(), null);
+        return (null, new List<Guid>(), null, null);
     }
 
     // ── Filter engineer IDs by ASP.NET Core role ──────────────────────────────
 
     private async Task<List<Guid>> FilterByRoleAsync(
-        List<Guid> engineerIds, string roleName, CancellationToken ct)
+        List<Guid> engineerIds, List<Guid>? scopeDeptIds, string roleName, CancellationToken ct)
     {
         if (engineerIds.Count == 0) return new List<Guid>();
 
@@ -241,10 +238,17 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
             .Select(ur => ur.UserId)
             .ToListAsync(ct)).ToHashSet();
 
-        return await _db.Engineers
-            .Where(e => engineerIds.Contains(e.Id) && usersInRole.Contains(e.ApplicationUserId))
-            .Select(e => e.Id)
-            .ToListAsync(ct);
+        var inRole = _db.Engineers
+            .Where(e => engineerIds.Contains(e.Id) && usersInRole.Contains(e.ApplicationUserId));
+
+        // The identity role only says they hold it somewhere. Within specific departments, someone
+        // whose rows there carry a different role (its team leader, say) is not a site engineer of it.
+        if (scopeDeptIds is not null)
+            inRole = inRole.Where(e =>
+                !e.EngineerDepartments.Any(ed => scopeDeptIds.Contains(ed.DepartmentId))
+                || e.EngineerDepartments.Any(ed => scopeDeptIds.Contains(ed.DepartmentId) && ed.RoleId == roleId));
+
+        return await inRole.Select(e => e.Id).ToListAsync(ct);
     }
 
     // ── Site Engineer Metrics ─────────────────────────────────────────────────
@@ -737,12 +741,12 @@ public class PerformanceAnalyticsService : IPerformanceAnalyticsService
         // returnIds: who the response should actually include. rankingPoolIds: the full peer group
         // to rank against (superset of returnIds) — see ResolveAllowedEngineersAsync for why these
         // must be different when an engineerId filter is given.
-        var (returnIds, rankingPoolIds, deptName) = await ResolveAllowedEngineersAsync(filter, ct);
+        var (returnIds, rankingPoolIds, deptName, scopeDeptIds) = await ResolveAllowedEngineersAsync(filter, ct);
         if (returnIds is null)
             return Error.Forbidden("Performance.Forbidden", "You do not have access to this data.");
 
-        var siteIds   = await FilterByRoleAsync(rankingPoolIds, RoleNames.Siteengineer,   ct);
-        var officeIds = await FilterByRoleAsync(rankingPoolIds, RoleNames.Officeengineer, ct);
+        var siteIds   = await FilterByRoleAsync(rankingPoolIds, scopeDeptIds, RoleNames.Siteengineer,   ct);
+        var officeIds = await FilterByRoleAsync(rankingPoolIds, scopeDeptIds, RoleNames.Officeengineer, ct);
 
         // Reuse base metrics — each engineer's own analysis start date (explicit FromDate filter,
         // else EffectiveDate, else CreatedDate) is resolved inside these builders. Computed over the
